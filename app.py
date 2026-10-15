@@ -13,7 +13,7 @@ import json
 import base64
 import requests
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # Fallback local OCR engine
 try:
@@ -29,7 +29,6 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Locate poster image if available
 def get_banner_image():
     for filename in ["brs_banner_bg.png", "1461945.png", "brs_banner_bg.jpg", "brs_logo.webp", "brs_logo.jpg"]:
         if os.path.exists(filename):
@@ -38,7 +37,7 @@ def get_banner_image():
 
 banner_img_path = get_banner_image()
 
-# BRS Styling + Discrete Credit Footer
+# BRS Styling + Custom Admin Badges
 st.markdown("""
 <style>
     .stApp {
@@ -47,7 +46,7 @@ st.markdown("""
     }
 
     .main .block-container {
-        max-width: 1220px;
+        max-width: 1240px;
         padding-top: 1rem;
         padding-bottom: 3.5rem;
     }
@@ -100,6 +99,15 @@ st.markdown("""
         border-radius: 12px;
         padding: 16px 20px;
         margin: 16px 0;
+    }
+
+    .volunteer-admin-card {
+        background: #FFFFFF;
+        border: 1.5px solid #F8BBD0;
+        border-radius: 12px;
+        padding: 16px;
+        margin-bottom: 12px;
+        box-shadow: 0 4px 12px rgba(230, 26, 141, 0.05);
     }
 
     label[data-testid="stWidgetLabel"] p {
@@ -187,7 +195,6 @@ st.markdown("""
         font-weight: 800 !important;
     }
 
-    /* Clean, Non-intrusive Developer Footer */
     .developer-footer {
         text-align: center;
         margin-top: 36px;
@@ -208,11 +215,15 @@ st.markdown("""
 DB_FILE = "mlc_users.db"
 SHEET_ID = "1DiP4t2s3aUt_fOLEMjhGCy_nacXUhIfEl-y7kdV3WBU"
 
-HEADERS = [
+VOTER_HEADERS = [
     "Timestamp", "Application ID", "Applicant Name", "Gender", 
     "Relation Name", "House Number", "Constituency", "Ack District", 
     "Ack Status", "Jurisdiction District", "Mandal", "Revenue Village / Ward", 
     "Reference Name", "Mobile Number", "Remarks", "Operator Username"
+]
+
+USER_HEADERS = [
+    "Username", "Password", "Full Name", "Role", "Status", "Last Active", "Created At"
 ]
 
 def render_top_poster():
@@ -226,39 +237,200 @@ def render_footer():
     </div>
     """, unsafe_allow_html=True)
 
-# Database Setup
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (
-                    username TEXT PRIMARY KEY,
-                    password_hash TEXT,
-                    full_name TEXT,
-                    role TEXT,
-                    status TEXT
-                )''')
-    c.execute('''CREATE TABLE IF NOT EXISTS duplicate_audit (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp TEXT,
-                    application_id TEXT,
-                    applicant_name TEXT,
-                    operator TEXT
-                )''')
-    c.execute('''CREATE TABLE IF NOT EXISTS local_records (
-                    application_id TEXT PRIMARY KEY,
-                    applicant_name TEXT,
-                    timestamp TEXT
-                )''')
-    c.execute("SELECT * FROM users WHERE username = 'admin'")
-    if not c.fetchone():
-        pwd_hash = hashlib.sha256("Admin@123".encode()).hexdigest()
-        c.execute("INSERT INTO users VALUES ('admin', ?, 'BRS Central War Room', 'Admin', 'Approved')", (pwd_hash,))
-    conn.commit()
-    conn.close()
+# ==============================================================================
+# PERMANENT GOOGLE SHEETS CONNECTOR (VOTERS & USERS CLOUD STORAGE)
+# ==============================================================================
+@st.cache_resource(ttl=300)
+def get_google_sheet_client():
+    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+    creds = None
+    if "gcp_service_account" in st.secrets:
+        creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
+    elif os.path.exists("service_account.json"):
+        creds = Credentials.from_service_account_file("service_account.json", scopes=scopes)
+    else:
+        return None, "Missing credentials file or Streamlit Cloud Secrets."
 
-init_db()
+    try:
+        gc = gspread.authorize(creds)
+        spreadsheet = gc.open_by_key(SHEET_ID)
+        return spreadsheet, None
+    except Exception as e:
+        return None, str(e)
 
-# Safe Pre-Widget Session Cleanup
+def get_voter_worksheet():
+    sp, err = get_google_sheet_client()
+    if err:
+        return None, err
+    try:
+        ws = sp.sheet1
+        rows = ws.get_all_values()
+        if not rows or rows[0] != VOTER_HEADERS:
+            if not rows:
+                ws.append_row(VOTER_HEADERS)
+            else:
+                ws.insert_row(VOTER_HEADERS, index=1)
+        return ws, None
+    except Exception as ex:
+        return None, str(ex)
+
+def get_users_worksheet():
+    sp, err = get_google_sheet_client()
+    if err:
+        return None, err
+    try:
+        try:
+            ws = sp.worksheet("Users")
+        except gspread.exceptions.WorksheetNotFound:
+            ws = sp.add_worksheet(title="Users", rows="500", cols="10")
+            ws.append_row(USER_HEADERS)
+            # Default Admin User
+            ws.append_row([
+                "admin", "Admin@123", "BRS Central War Room", "Admin", 
+                "Approved", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ])
+        
+        rows = ws.get_all_values()
+        if not rows or rows[0] != USER_HEADERS:
+            if not rows:
+                ws.append_row(USER_HEADERS)
+            else:
+                ws.insert_row(USER_HEADERS, index=1)
+        return ws, None
+    except Exception as ex:
+        return None, str(ex)
+
+# ==============================================================================
+# PERMANENT CLOUD AUTHENTICATION & VOLUNTEER CONTROLLER
+# ==============================================================================
+def load_all_users_from_cloud():
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return pd.DataFrame(columns=USER_HEADERS)
+    try:
+        data = ws.get_all_values()
+        if len(data) > 1:
+            df = pd.DataFrame(data[1:], columns=data[0])
+            return df
+        return pd.DataFrame(columns=USER_HEADERS)
+    except Exception:
+        return pd.DataFrame(columns=USER_HEADERS)
+
+def verify_cloud_user(username, password):
+    df = load_all_users_from_cloud()
+    if df.empty or "Username" not in df.columns:
+        if username == "admin" and password == "Admin@123":
+            return ("BRS Central War Room", "Admin", "Approved")
+        return None
+    
+    match = df[(df["Username"].str.strip().str.lower() == username.strip().lower()) & 
+               (df["Password"] == password)]
+    
+    if not match.empty:
+        row = match.iloc[0]
+        # Update last active timestamp in cloud
+        update_user_last_active(row["Username"])
+        return (row["Full Name"], row["Role"], row["Status"])
+    return None
+
+def register_cloud_user(username, password, full_name):
+    df = load_all_users_from_cloud()
+    if not df.empty and "Username" in df.columns:
+        if username.strip().lower() in df["Username"].str.strip().str.lower().values:
+            return False, "Username already exists. Please choose a different one."
+    
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False, f"Could not connect to Users Database: {err}"
+    
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    new_user_row = [username.strip(), password.strip(), full_name.strip(), "Staff", "Pending", now_str, now_str]
+    try:
+        ws.append_row(new_user_row)
+        return True, "Registration successful! Awaiting Admin approval in Central War Room."
+    except Exception as e:
+        return False, f"Error saving registration: {e}"
+
+def update_user_status_cloud(username, new_status):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        s_idx = header.index("Status")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.update_cell(i, s_idx + 1, new_status)
+                return True
+        return False
+    except Exception:
+        return False
+
+def reset_user_password_cloud(username, new_password):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        p_idx = header.index("Password")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.update_cell(i, p_idx + 1, new_password)
+                return True
+        return False
+    except Exception:
+        return False
+
+def delete_user_cloud(username):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.delete_rows(i)
+                return True
+        return False
+    except Exception:
+        return False
+
+def update_user_last_active(username):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        act_idx = header.index("Last Active")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.update_cell(i, act_idx + 1, now_str)
+                break
+    except Exception:
+        pass
+
+def is_user_online(last_active_str):
+    if not last_active_str or pd.isna(last_active_str):
+        return False, "Never"
+    try:
+        dt = datetime.strptime(str(last_active_str).strip(), "%Y-%m-%d %H:%M:%S")
+        if datetime.now() - dt <= timedelta(minutes=15):
+            return True, "Active now"
+        return False, dt.strftime("%d %b, %I:%M %p")
+    except Exception:
+        return False, str(last_active_str)
+
+# Pre-Widget Safe Session Reset
 if st.session_state.get("clear_form_trigger", False):
     st.session_state["inp_app_id"] = ""
     st.session_state["inp_name"] = ""
@@ -489,32 +661,9 @@ JURISDICTION_DATA = {
     }
 }
 
-# High-Speed Cached Google Sheets Connector
-@st.cache_resource(ttl=300)
-def get_cached_worksheet():
-    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
-    creds = None
-    if "gcp_service_account" in st.secrets:
-        creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
-    elif os.path.exists("service_account.json"):
-        creds = Credentials.from_service_account_file("service_account.json", scopes=scopes)
-    else:
-        return None, "Missing credentials file or Streamlit Cloud Secrets."
-
-    try:
-        gc = gspread.authorize(creds)
-        sh = gc.open_by_key(SHEET_ID).sheet1
-        return sh, None
-    except Exception as e:
-        return None, str(e)
-
-def get_worksheet():
-    return get_cached_worksheet()
-
 # Multi-Key Rotation Pool Retriever
 def get_configured_api_keys():
     keys = []
-
     if st.session_state.get("custom_gemini_key", "").strip():
         keys.append(st.session_state["custom_gemini_key"].strip())
 
@@ -546,7 +695,7 @@ def get_configured_api_keys():
             deduped.append(clean_k)
     return deduped
 
-# Automated Fast Image Enhancement Pipeline
+# Image Enhancement Pipeline
 def enhance_image_for_ocr(image_bytes):
     try:
         img = Image.open(io.BytesIO(image_bytes))
@@ -569,7 +718,7 @@ def enhance_image_for_ocr(image_bytes):
     except Exception:
         return image_bytes, "image/jpeg"
 
-# Instant Text Parsing Rules (< 0.001s)
+# Instant Text Parsing Rules
 def extract_fields_from_raw_text(text):
     normalized = re.sub(r'[\r\t\f\v]', ' ', text)
     normalized = re.sub(r'[ \xa0]+', ' ', normalized)
@@ -644,7 +793,6 @@ def parse_acknowledgement_pdf(file_bytes):
     except Exception:
         return {}, ""
 
-# Fast JSON parser
 def clean_and_parse_json(text_content):
     txt = text_content.strip()
     match = re.search(r'(\{[\s\S]*\})', txt)
@@ -757,52 +905,6 @@ def extract_universal_document(uploaded_file, file_bytes, api_keys):
 
     return {}, "", "Failed", err_detail
 
-def verify_user(username, password):
-    pwd_hash = hashlib.sha256(password.encode()).hexdigest()
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT full_name, role, status FROM users WHERE username = ? AND password_hash = ?", (username, pwd_hash))
-    user = c.fetchone()
-    conn.close()
-    return user
-
-def register_user(username, password, full_name):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    pwd_hash = hashlib.sha256(password.encode()).hexdigest()
-    try:
-        c.execute("INSERT INTO users VALUES (?, ?, ?, 'Staff', 'Pending')", (username, pwd_hash, full_name))
-        conn.commit()
-        conn.close()
-        return True, "Registration successful! Awaiting War Room approval."
-    except sqlite3.IntegrityError:
-        conn.close()
-        return False, "Username already exists."
-
-def check_duplicate_local(app_id):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("SELECT 1 FROM local_records WHERE application_id = ?", (app_id,))
-    exists = c.fetchone() is not None
-    conn.close()
-    return exists
-
-def record_local_entry(app_id, name):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("INSERT OR REPLACE INTO local_records VALUES (?, ?, ?)",
-              (app_id, name, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-    conn.commit()
-    conn.close()
-
-def log_duplicate(app_id, name, operator):
-    conn = sqlite3.connect(DB_FILE)
-    c = conn.cursor()
-    c.execute("INSERT INTO duplicate_audit (timestamp, application_id, applicant_name, operator) VALUES (?, ?, ?, ?)",
-              (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), app_id, name, operator))
-    conn.commit()
-    conn.close()
-
 # Session State Initialization
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
@@ -836,7 +938,9 @@ for k, default_val in widget_keys.items():
     if k not in st.session_state:
         st.session_state[k] = default_val
 
-# Login Screen
+# ==============================================================================
+# AUTHENTICATION SCREEN (BACKED BY PERMANENT GOOGLE SHEETS)
+# ==============================================================================
 if not st.session_state.logged_in:
     render_top_poster()
 
@@ -847,15 +951,15 @@ if not st.session_state.logged_in:
 
         with tab1:
             with st.form("login_form"):
-                uname = st.text_input("Username", placeholder="e.g. admin")
+                uname = st.text_input("Username", placeholder="e.g. admin or volunteer username")
                 pword = st.text_input("Password", type="password", placeholder="Enter your password")
                 submit = st.form_submit_button("🚀 Sign In to Console", use_container_width=True)
                 if submit:
-                    user_info = verify_user(uname, pword)
+                    user_info = verify_cloud_user(uname, pword)
                     if user_info:
                         fname, role, status = user_info
                         if status != "Approved":
-                            st.error("⏳ Account pending War Room Admin approval.")
+                            st.error("⏳ Account pending War Room Admin approval in Google Sheets.")
                         else:
                             st.session_state.logged_in = True
                             st.session_state.username = uname
@@ -868,14 +972,14 @@ if not st.session_state.logged_in:
         with tab2:
             with st.form("register_form"):
                 new_name = st.text_input("Full Name", placeholder="Your Full Name")
-                new_uname = st.text_input("Desired Username", placeholder="Choose username")
+                new_uname = st.text_input("Desired Username", placeholder="Choose username (e.g. khammam_kavitha)")
                 new_pwd = st.text_input("Password", type="password", placeholder="Create password")
                 reg_submit = st.form_submit_button("Submit Registration", use_container_width=True)
                 if reg_submit:
                     if not new_uname or not new_pwd or not new_name:
                         st.warning("All fields are required.")
                     else:
-                        ok, msg = register_user(new_uname, new_pwd, new_name)
+                        ok, msg = register_cloud_user(new_uname, new_pwd, new_name)
                         if ok:
                             st.success(msg)
                         else:
@@ -896,7 +1000,9 @@ if not st.session_state.logged_in:
 
     st.stop()
 
-# Workspace
+# ==============================================================================
+# AUTHENTICATED WORKSPACE
+# ==============================================================================
 configured_keys = get_configured_api_keys()
 
 with st.sidebar:
@@ -921,34 +1027,21 @@ with st.sidebar:
             st.session_state["custom_gemini_key"] = custom_k
             configured_keys = get_configured_api_keys()
 
-    if st.session_state.role == "Admin":
-        st.subheader("👥 Volunteer Approvals")
-        conn = sqlite3.connect(DB_FILE)
-        users_df = pd.read_sql_query("SELECT username, full_name, role, status FROM users", conn)
-        conn.close()
-
-        pending_users = users_df[users_df["status"] == "Pending"]
-        if not pending_users.empty:
-            for _, row in pending_users.iterrows():
-                col1, col2 = st.columns([2, 1])
-                col1.caption(f"{row['full_name']} (`{row['username']}`)")
-                if col2.button("Approve", key=f"app_{row['username']}"):
-                    conn = sqlite3.connect(DB_FILE)
-                    conn.execute("UPDATE users SET status = 'Approved' WHERE username = ?", (row['username'],))
-                    conn.commit()
-                    conn.close()
-                    st.rerun()
-        else:
-            st.caption("No pending registrations.")
-
 render_top_poster()
 
+# Top Tab Navigation (Includes new dedicated Admin Volunteer Control Room)
 if st.session_state.role == "Admin":
-    main_tab1, main_tab2 = st.tabs(["📥 Data Ingestion & Form-18 Processing", "📊 War Room Analytics & Mandal Breakdown"])
+    main_tab1, main_tab2, main_tab3 = st.tabs([
+        "📥 Data Ingestion & Form-18 Processing", 
+        "📊 War Room Analytics & Mandal Breakdown",
+        "👥 Volunteer Management & Access Control"
+    ])
 else:
     main_tab1 = st.container()
 
+# ==============================================================================
 # TAB 1: FORM-18 ENTRY
+# ==============================================================================
 with main_tab1:
     upload_col, data_col = st.columns([1, 1.25], gap="large")
 
@@ -1097,7 +1190,7 @@ with main_tab1:
         save_btn = st.button("🚗 Save & Submit to BRS Voter Database", use_container_width=True)
         st.markdown('</div>', unsafe_allow_html=True)
 
-        # 📲 1-Click WhatsApp Voter Confirmation Card
+        # 📲 1-Click WhatsApp Confirmation
         if st.session_state.get("last_saved_voter"):
             voter = st.session_state["last_saved_voter"]
             v_name = voter.get("name", "")
@@ -1130,15 +1223,19 @@ with main_tab1:
             elif clean_mobile and not is_mobile_valid:
                 st.error("Please provide a valid 10-digit mobile number or leave it blank.")
             else:
-                if check_duplicate_local(app_id):
-                    log_duplicate(app_id, name, st.session_state.username)
-                    st.warning(f"⚠️ Duplicate Detected! Application ID {app_id} already exists in database. Logged in audit trail.")
+                ws, err = get_voter_worksheet()
+                if ws is None:
+                    st.error(f"Database Connection Failed: {err}")
                 else:
-                    ws, err = get_worksheet()
-                    if ws is None:
-                        st.error(f"Database Connection Failed: {err}")
-                    else:
-                        try:
+                    try:
+                        rows = ws.get_all_values()
+                        header_row = rows[0] if rows else VOTER_HEADERS
+                        idx = header_row.index("Application ID") if "Application ID" in header_row else 1
+                        existing_ids = [r[idx] for r in rows[1:] if len(r) > idx]
+
+                        if app_id in existing_ids:
+                            st.warning(f"⚠️ Duplicate Detected! Application ID {app_id} already exists in database.")
+                        else:
                             new_entry = [
                                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                                 app_id, name, gender, relation, house_no,
@@ -1147,7 +1244,6 @@ with main_tab1:
                                 ref_name, clean_mobile, remarks, st.session_state.username
                             ]
                             ws.append_row(new_entry)
-                            record_local_entry(app_id, name)
                             
                             st.session_state["last_saved_voter"] = {
                                 "name": name,
@@ -1160,17 +1256,19 @@ with main_tab1:
                             
                             st.session_state["clear_form_trigger"] = True
                             st.rerun()
-                        except Exception as ex:
-                            st.error(f"Error appending row: {ex}")
+                    except Exception as ex:
+                        st.error(f"Error appending row: {ex}")
 
     render_footer()
 
-# TAB 2: WAR ROOM ANALYTICS
+# ==============================================================================
+# TAB 2: WAR ROOM ANALYTICS & DEMOGRAPHICS
+# ==============================================================================
 if st.session_state.role == "Admin":
     with main_tab2:
         st.markdown("### 📊 Constituency Consolidation Dashboard")
 
-        ws, err = get_worksheet()
+        ws, err = get_voter_worksheet()
         if ws is None:
             st.error(f"Cannot load live analytics: {err}")
         else:
@@ -1181,24 +1279,18 @@ if st.session_state.role == "Admin":
                 else:
                     df = pd.DataFrame(sheet_data[1:], columns=sheet_data[0])
 
-                    conn = sqlite3.connect(DB_FILE)
-                    dup_df = pd.read_sql_query("SELECT * FROM duplicate_audit ORDER BY id DESC", conn)
-                    conn.close()
-
                     today_str = datetime.now().strftime("%Y-%m-%d")
                     today_votes = df[df["Timestamp"].str.startswith(today_str)].shape[0] if "Timestamp" in df.columns else 0
 
-                    m1, m2, m3, m4, m5 = st.columns(5)
+                    m1, m2, m3, m4 = st.columns(4)
                     total_votes = len(df)
                     unique_voters = df["Application ID"].nunique() if "Application ID" in df.columns else total_votes
-                    duplicate_attempts = len(dup_df)
                     active_operators = df["Operator Username"].nunique() if "Operator Username" in df.columns else 1
 
                     m1.metric("Total Ingested Votes", f"{total_votes:,}")
                     m2.metric("Today's Mobilization", f"{today_votes:,}")
                     m3.metric("Unique Verified Voters", f"{unique_voters:,}")
-                    m4.metric("Duplicates Filtered", f"{duplicate_attempts:,}")
-                    m5.metric("Active War Room Cadre", f"{active_operators}")
+                    m4.metric("Active War Room Cadre", f"{active_operators}")
 
                     st.write("")
                     csv_bytes = df.to_csv(index=False).encode('utf-8')
@@ -1212,8 +1304,23 @@ if st.session_state.role == "Admin":
 
                     st.divider()
 
+                    # Gemini AI Add-on: Demographics & Gender Breakdown
+                    st.subheader("🎯 Voter Demographic Insights")
+                    demo_col1, demo_col2 = st.columns([1, 1.4])
+                    with demo_col1:
+                        if "Gender" in df.columns:
+                            gender_series = df["Gender"].str.capitalize().value_counts().reset_index()
+                            gender_series.columns = ["Gender", "Count"]
+                            st.write("**Gender Distribution**")
+                            st.dataframe(gender_series, use_container_width=True, hide_index=True)
+                    with demo_col2:
+                        if "Gender" in df.columns:
+                            st.bar_chart(gender_series.set_index("Gender"), color="#E61A8D")
+
+                    st.divider()
+
+                    # Operator & Cadre Leaderboard
                     lead_col1, lead_col2 = st.columns(2)
-                    
                     with lead_col1:
                         st.subheader("🏆 Top Operator Leaderboard")
                         if "Operator Username" in df.columns:
@@ -1236,7 +1343,6 @@ if st.session_state.role == "Admin":
 
                     st.subheader("📍 Mandal-Wise Mobilization Breakdown")
                     d_col1, _ = st.columns([1, 2])
-
                     with d_col1:
                         dist_filter = st.selectbox(
                             "Filter by Revenue District",
@@ -1257,22 +1363,164 @@ if st.session_state.role == "Admin":
                             st.write(f"**Mandal Distribution Chart**")
                             st.bar_chart(mandal_counts.set_index("Mandal"), color="#E61A8D")
 
-                    st.divider()
-
-                    st.subheader("🚨 Live Duplicate Submissions Log")
-                    if not dup_df.empty:
-                        st.dataframe(
-                            dup_df[["timestamp", "application_id", "applicant_name", "operator"]],
-                            use_container_width=True,
-                            hide_index=True
-                        )
-                    else:
-                        st.caption("Zero duplicate attempts recorded so far.")
-
                     with st.expander("📄 View Latest 50 Ingested Voter Records"):
                         st.dataframe(df.tail(50), use_container_width=True)
 
             except Exception as e:
                 st.error(f"Error computing dashboard analytics: {e}")
+
+        render_footer()
+
+# ==============================================================================
+# TAB 3: VOLUNTEER MANAGEMENT & ACCESS CONTROL (ADMIN ONLY)
+# ==============================================================================
+if st.session_state.role == "Admin":
+    with main_tab3:
+        st.markdown("### 👥 Central Volunteer Control Room")
+        st.caption("All volunteer accounts are permanently stored and managed in your Google Sheets `Users` tab.")
+
+        users_df = load_all_users_from_cloud()
+
+        if users_df.empty or "Username" not in users_df.columns:
+            st.warning("No volunteer accounts found in Google Sheets.")
+        else:
+            # 1. Quick Filter & Overview Cards
+            total_volunteers = len(users_df)
+            approved_count = len(users_df[users_df["Status"] == "Approved"])
+            pending_count = len(users_df[users_df["Status"] == "Pending"])
+            
+            # Check online count
+            online_count = 0
+            online_statuses = {}
+            for _, u_row in users_df.iterrows():
+                is_on, last_seen_text = is_user_online(u_row.get("Last Active", ""))
+                online_statuses[u_row["Username"]] = (is_on, last_seen_text)
+                if is_on:
+                    online_count += 1
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Total Enrolled Volunteers", f"{total_volunteers}")
+            k2.metric("Active Online Volunteers", f"🟢 {online_count}")
+            k3.metric("Approved Access", f"{approved_count}")
+            k4.metric("Pending Approvals", f"⏳ {pending_count}")
+
+            st.divider()
+
+            # 2. Volunteer Roster with Live Status, Credentials & Action Controls
+            st.subheader("📋 Volunteer Roster & Credentials")
+
+            status_filter = st.radio(
+                "Filter Volunteer List:", 
+                ["All Volunteers", "Pending Only", "Approved Only", "Online Now 🟢"], 
+                horizontal=True
+            )
+
+            display_df = users_df.copy()
+            if status_filter == "Pending Only":
+                display_df = display_df[display_df["Status"] == "Pending"]
+            elif status_filter == "Approved Only":
+                display_df = display_df[display_df["Status"] == "Approved"]
+            elif status_filter == "Online Now 🟢":
+                online_usernames = [u for u, (on, _) in online_statuses.items() if on]
+                display_df = display_df[display_df["Username"].isin(online_usernames)]
+
+            if display_df.empty:
+                st.info("No volunteers match this filter.")
+            else:
+                for _, u_row in display_df.iterrows():
+                    u_name = u_row["Username"]
+                    f_name = u_row["Full Name"]
+                    u_pass = u_row["Password"]
+                    u_status = u_row["Status"]
+                    is_on, last_seen = online_statuses.get(u_name, (False, "Never"))
+
+                    status_badge = "🟢 **Online**" if is_on else f"⚪ **Offline** ({last_seen})"
+                    approval_badge = "✅ Approved" if u_status == "Approved" else "⏳ Pending Approval"
+
+                    with st.container():
+                        st.markdown(f"""
+                        <div class="volunteer-admin-card">
+                            <div style="display:flex; justify-content:space-between; align-items:center;">
+                                <div>
+                                    <span style="font-size:16px; font-weight:800; color:#880E4F;">{f_name}</span>
+                                    <span style="font-size:13px; color:#475569; margin-left:8px;">(@{u_name})</span>
+                                </div>
+                                <div>
+                                    <span style="font-size:13px; font-weight:700; margin-right:12px;">{status_badge}</span>
+                                    <span style="font-size:13px; font-weight:700; color:{'#2E7D32' if u_status == 'Approved' else '#E65100'};">{approval_badge}</span>
+                                </div>
+                            </div>
+                            <div style="margin-top:8px; font-size:13px; color:#334155;">
+                                🔑 <strong>Password:</strong> <code>{u_pass}</code> | <strong>Role:</strong> {u_row.get('Role', 'Staff')} | <strong>Enrolled:</strong> {u_row.get('Created At', 'N/A')}
+                            </div>
+                        </div>
+                        """, unsafe_allow_html=True)
+
+                        ac1, ac2, ac3, ac4 = st.columns([1, 1, 1.2, 1.4])
+
+                        with ac1:
+                            if u_status == "Pending":
+                                if st.button(f"Approve ✅", key=f"apprv_{u_name}", use_container_width=True):
+                                    update_user_status_cloud(u_name, "Approved")
+                                    st.success(f"Approved {f_name}")
+                                    st.rerun()
+                            else:
+                                if u_name != "admin":
+                                    if st.button(f"Revoke ⏸️", key=f"revk_{u_name}", use_container_width=True):
+                                        update_user_status_cloud(u_name, "Pending")
+                                        st.warning(f"Revoked {f_name}")
+                                        st.rerun()
+
+                        with ac2:
+                            if u_name != "admin":
+                                if st.button(f"Delete 🗑️", key=f"del_{u_name}", use_container_width=True):
+                                    delete_user_cloud(u_name)
+                                    st.error(f"Deleted {f_name}")
+                                    st.rerun()
+
+                        with ac3:
+                            with st.popover(f"Reset Password 🔒"):
+                                new_pwd_val = st.text_input("New Password", key=f"reset_pwd_{u_name}")
+                                if st.button("Confirm Reset", key=f"btn_reset_{u_name}"):
+                                    if new_pwd_val:
+                                        reset_user_password_cloud(u_name, new_pwd_val)
+                                        st.success(f"Password reset for {u_name}!")
+                                        st.rerun()
+
+                        with ac4:
+                            # 1-Click WhatsApp Credentials Dispatch
+                            dispatch_msg = (
+                                f"🌸 *BRS War Room Console — Login Credentials*\n\n"
+                                f"నమస్కారం {f_name} గారు,\n"
+                                f"మీ వాలంటీర్ ఖాతా BRS MLC Console లో ఆమోదించబడింది.\n\n"
+                                f"👤 *Username:* {u_name}\n"
+                                f"🔑 *Password:* {u_pass}\n"
+                                f"🌐 *Console Link:* https://brs-mlc-voter-console.streamlit.app\n\n"
+                                f"నల్గొండ - వరంగల్ - ఖమ్మం గ్రాడ్యుయేట్ ఎమ్మెల్సీ ఎన్నికల్లో మన ఓటు — *కారు గుర్తుకే* 🚗"
+                            )
+                            wa_dispatch_url = f"https://wa.me/?text={urllib.parse.quote(dispatch_msg)}"
+                            st.link_button("📲 Share Credentials", wa_dispatch_url, use_container_width=True)
+
+            st.divider()
+
+            # 3. Add Volunteer Directly (Admin Bypass)
+            st.subheader("➕ Direct Volunteer Enrollment (Admin)")
+            with st.form("admin_create_volunteer_form"):
+                ca1, ca2, ca3 = st.columns(3)
+                ad_name = ca1.text_input("Full Name", placeholder="e.g. Ramesh Reddy")
+                ad_uname = ca2.text_input("Username", placeholder="e.g. warangal_ramesh")
+                ad_pwd = ca3.text_input("Assign Password", placeholder="e.g. BRS@2026")
+                add_sub = st.form_submit_button("Create & Pre-Approve Volunteer", use_container_width=True)
+                if add_sub:
+                    if not ad_name or not ad_uname or not ad_pwd:
+                        st.warning("All fields are required.")
+                    else:
+                        ok, msg = register_cloud_user(ad_uname, ad_pwd, ad_name)
+                        if ok:
+                            update_user_status_cloud(ad_uname, "Approved")
+                            st.success(f"Volunteer '{ad_name}' created and pre-approved!")
+                            st.rerun()
+                        else:
+                            st.error(msg)
 
         render_footer()
