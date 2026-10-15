@@ -37,12 +37,64 @@ def get_banner_image():
 
 banner_img_path = get_banner_image()
 
-# BRS Styling + Custom Admin Badges
+# ==============================================================================
+# DUAL-MODE ADAPTIVE THEME CSS (LIGHT & DARK MODE READY)
+# ==============================================================================
 st.markdown("""
 <style>
+    /* CSS Variables for Dynamic Light / Dark Mode */
+    :root {
+        --app-bg: linear-gradient(180deg, #FFF0F6 0%, #FFFFFF 50%, #FFEBF2 100%);
+        --card-bg: #FFFFFF;
+        --card-border: #F8BBD0;
+        --text-main: #1E293B;
+        --text-sub: #475569;
+        --label-color: #880E4F;
+        --input-bg: #FFF9FB;
+        --input-border: #F48FB1;
+        --input-text: #0F172A;
+        --lens-bg: linear-gradient(135deg, #FFFFFF 0%, #FFF5F9 100%);
+        --info-bg: #FFFFFF;
+        --sidebar-bg: #FFF7FA;
+    }
+
+    /* Dark Mode Auto-Detection via Streamlit Theme and OS Prefers */
+    @media (prefers-color-scheme: dark) {
+        :root {
+            --app-bg: linear-gradient(180deg, #12111A 0%, #1A1824 50%, #15131F 100%);
+            --card-bg: #222030;
+            --card-border: #D81B60;
+            --text-main: #F8FAFC;
+            --text-sub: #CBD5E1;
+            --label-color: #FF80AB;
+            --input-bg: #2B283D;
+            --input-border: #AD1457;
+            --input-text: #FFFFFF;
+            --lens-bg: linear-gradient(135deg, #262335 0%, #201E2D 100%);
+            --info-bg: #222030;
+            --sidebar-bg: #181622;
+        }
+    }
+
+    /* Support Streamlit's explicit dark theme tag */
+    [data-theme="dark"] {
+        --app-bg: linear-gradient(180deg, #12111A 0%, #1A1824 50%, #15131F 100%);
+        --card-bg: #222030;
+        --card-border: #D81B60;
+        --text-main: #F8FAFC;
+        --text-sub: #CBD5E1;
+        --label-color: #FF80AB;
+        --input-bg: #2B283D;
+        --input-border: #AD1457;
+        --input-text: #FFFFFF;
+        --lens-bg: linear-gradient(135deg, #262335 0%, #201E2D 100%);
+        --info-bg: #222030;
+        --sidebar-bg: #181622;
+    }
+
     .stApp {
-        background: linear-gradient(180deg, #FFF0F6 0%, #FFFFFF 50%, #FFEBF2 100%) !important;
-        color: #1E293B;
+        background: var(--app-bg) !important;
+        color: var(--text-main) !important;
     }
 
     .main .block-container {
@@ -52,15 +104,15 @@ st.markdown("""
     }
 
     .lens-header-card {
-        background: linear-gradient(135deg, #FFFFFF 0%, #FFF5F9 100%);
-        border: 2px solid #F48FB1;
+        background: var(--lens-bg);
+        border: 2px solid var(--card-border);
         border-radius: 14px;
         padding: 14px 18px;
         margin-bottom: 16px;
         display: flex;
         align-items: center;
         gap: 12px;
-        box-shadow: 0 4px 14px rgba(230, 26, 141, 0.08);
+        box-shadow: 0 4px 14px rgba(230, 26, 141, 0.12);
     }
     .lens-icon-badge {
         font-size: 28px;
@@ -75,26 +127,26 @@ st.markdown("""
     .lens-title {
         font-size: 16px;
         font-weight: 800;
-        color: #880E4F;
+        color: var(--label-color);
         margin: 0;
     }
     .lens-desc {
         font-size: 12.5px;
-        color: #64748B;
+        color: var(--text-sub);
         margin: 2px 0 0 0;
     }
 
     .voter-card-container {
-        background: #FFFFFF !important;
-        border: 2px solid #F8BBD0 !important;
+        background: var(--card-bg) !important;
+        border: 2px solid var(--card-border) !important;
         border-radius: 16px !important;
         padding: 24px 22px !important;
-        box-shadow: 0 10px 28px rgba(230, 26, 141, 0.10) !important;
+        box-shadow: 0 10px 28px rgba(230, 26, 141, 0.12) !important;
         margin-bottom: 20px;
     }
 
     .wa-card {
-        background: #E8F5E9;
+        background: rgba(46, 125, 50, 0.12);
         border: 2px solid #81C784;
         border-radius: 12px;
         padding: 16px 20px;
@@ -102,26 +154,26 @@ st.markdown("""
     }
 
     .volunteer-admin-card {
-        background: #FFFFFF;
-        border: 1.5px solid #F8BBD0;
+        background: var(--card-bg);
+        border: 1.5px solid var(--card-border);
         border-radius: 12px;
         padding: 16px;
         margin-bottom: 12px;
-        box-shadow: 0 4px 12px rgba(230, 26, 141, 0.05);
+        box-shadow: 0 4px 12px rgba(230, 26, 141, 0.08);
     }
 
     label[data-testid="stWidgetLabel"] p {
         font-size: 14.5px !important;
         font-weight: 700 !important;
-        color: #880E4F !important;
+        color: var(--label-color) !important;
         margin-bottom: 4px !important;
     }
 
     .stTextInput input, .stSelectbox div[data-baseweb="select"] {
-        background-color: #FFF9FB !important;
-        border: 1.5px solid #F48FB1 !important;
+        background-color: var(--input-bg) !important;
+        border: 1.5px solid var(--input-border) !important;
         border-radius: 8px !important;
-        color: #0F172A !important;
+        color: var(--input-text) !important;
         font-size: 14.5px !important;
         font-weight: 600 !important;
     }
@@ -148,7 +200,7 @@ st.markdown("""
     button[data-baseweb="tab"] {
         font-weight: 700 !important;
         font-size: 14.5px !important;
-        color: #64748B !important;
+        color: var(--text-sub) !important;
     }
     button[data-baseweb="tab"][aria-selected="true"] {
         color: #E61A8D !important;
@@ -157,41 +209,41 @@ st.markdown("""
     }
 
     .portal-info-box {
-        background: #FFFFFF;
+        background: var(--info-bg);
         border-left: 5px solid #E61A8D;
         border-radius: 12px;
         padding: 16px 20px;
         margin-top: 18px;
         box-shadow: 0 4px 16px rgba(230, 26, 141, 0.08);
-        border: 1px solid #FCE4EC;
+        border: 1px solid var(--card-border);
     }
     .portal-info-box h4 {
-        color: #AD1457 !important;
+        color: var(--label-color) !important;
         font-size: 16px !important;
         font-weight: 800 !important;
         margin: 0 0 6px 0 !important;
     }
     .portal-info-box p {
-        color: #334155 !important;
+        color: var(--text-sub) !important;
         font-size: 13.5px !important;
         line-height: 1.5 !important;
         margin: 0 !important;
     }
 
     section[data-testid="stSidebar"] {
-        background-color: #FFF7FA !important;
-        border-right: 1.5px solid #F8BBD0 !important;
+        background-color: var(--sidebar-bg) !important;
+        border-right: 1.5px solid var(--card-border) !important;
     }
 
     div[data-testid="stMetric"] {
-        background: #FFFFFF;
+        background: var(--card-bg);
         border-left: 5px solid #E61A8D;
         border-radius: 12px;
         padding: 16px 20px;
         box-shadow: 0 4px 16px rgba(230, 26, 141, 0.10);
     }
     div[data-testid="stMetricValue"] {
-        color: #C2185B !important;
+        color: #E61A8D !important;
         font-weight: 800 !important;
     }
 
@@ -199,9 +251,9 @@ st.markdown("""
         text-align: center;
         margin-top: 36px;
         padding-top: 14px;
-        border-top: 1px dashed #F8BBD0;
+        border-top: 1px dashed var(--card-border);
         font-size: 13px;
-        color: #880E4F;
+        color: var(--label-color);
         font-weight: 600;
         letter-spacing: 0.3px;
     }
@@ -237,200 +289,39 @@ def render_footer():
     </div>
     """, unsafe_allow_html=True)
 
-# ==============================================================================
-# PERMANENT GOOGLE SHEETS CONNECTOR (VOTERS & USERS CLOUD STORAGE)
-# ==============================================================================
-@st.cache_resource(ttl=300)
-def get_google_sheet_client():
-    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
-    creds = None
-    if "gcp_service_account" in st.secrets:
-        creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
-    elif os.path.exists("service_account.json"):
-        creds = Credentials.from_service_account_file("service_account.json", scopes=scopes)
-    else:
-        return None, "Missing credentials file or Streamlit Cloud Secrets."
+# Database Setup
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS users (
+                    username TEXT PRIMARY KEY,
+                    password_hash TEXT,
+                    full_name TEXT,
+                    role TEXT,
+                    status TEXT
+                )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS duplicate_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT,
+                    application_id TEXT,
+                    applicant_name TEXT,
+                    operator TEXT
+                )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS local_records (
+                    application_id TEXT PRIMARY KEY,
+                    applicant_name TEXT,
+                    timestamp TEXT
+                )''')
+    c.execute("SELECT * FROM users WHERE username = 'admin'")
+    if not c.fetchone():
+        pwd_hash = hashlib.sha256("Admin@123".encode()).hexdigest()
+        c.execute("INSERT INTO users VALUES ('admin', ?, 'BRS Central War Room', 'Admin', 'Approved')", (pwd_hash,))
+    conn.commit()
+    conn.close()
 
-    try:
-        gc = gspread.authorize(creds)
-        spreadsheet = gc.open_by_key(SHEET_ID)
-        return spreadsheet, None
-    except Exception as e:
-        return None, str(e)
+init_db()
 
-def get_voter_worksheet():
-    sp, err = get_google_sheet_client()
-    if err:
-        return None, err
-    try:
-        ws = sp.sheet1
-        rows = ws.get_all_values()
-        if not rows or rows[0] != VOTER_HEADERS:
-            if not rows:
-                ws.append_row(VOTER_HEADERS)
-            else:
-                ws.insert_row(VOTER_HEADERS, index=1)
-        return ws, None
-    except Exception as ex:
-        return None, str(ex)
-
-def get_users_worksheet():
-    sp, err = get_google_sheet_client()
-    if err:
-        return None, err
-    try:
-        try:
-            ws = sp.worksheet("Users")
-        except gspread.exceptions.WorksheetNotFound:
-            ws = sp.add_worksheet(title="Users", rows="500", cols="10")
-            ws.append_row(USER_HEADERS)
-            # Default Admin User
-            ws.append_row([
-                "admin", "Admin@123", "BRS Central War Room", "Admin", 
-                "Approved", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            ])
-        
-        rows = ws.get_all_values()
-        if not rows or rows[0] != USER_HEADERS:
-            if not rows:
-                ws.append_row(USER_HEADERS)
-            else:
-                ws.insert_row(USER_HEADERS, index=1)
-        return ws, None
-    except Exception as ex:
-        return None, str(ex)
-
-# ==============================================================================
-# PERMANENT CLOUD AUTHENTICATION & VOLUNTEER CONTROLLER
-# ==============================================================================
-def load_all_users_from_cloud():
-    ws, err = get_users_worksheet()
-    if ws is None:
-        return pd.DataFrame(columns=USER_HEADERS)
-    try:
-        data = ws.get_all_values()
-        if len(data) > 1:
-            df = pd.DataFrame(data[1:], columns=data[0])
-            return df
-        return pd.DataFrame(columns=USER_HEADERS)
-    except Exception:
-        return pd.DataFrame(columns=USER_HEADERS)
-
-def verify_cloud_user(username, password):
-    df = load_all_users_from_cloud()
-    if df.empty or "Username" not in df.columns:
-        if username == "admin" and password == "Admin@123":
-            return ("BRS Central War Room", "Admin", "Approved")
-        return None
-    
-    match = df[(df["Username"].str.strip().str.lower() == username.strip().lower()) & 
-               (df["Password"] == password)]
-    
-    if not match.empty:
-        row = match.iloc[0]
-        # Update last active timestamp in cloud
-        update_user_last_active(row["Username"])
-        return (row["Full Name"], row["Role"], row["Status"])
-    return None
-
-def register_cloud_user(username, password, full_name):
-    df = load_all_users_from_cloud()
-    if not df.empty and "Username" in df.columns:
-        if username.strip().lower() in df["Username"].str.strip().str.lower().values:
-            return False, "Username already exists. Please choose a different one."
-    
-    ws, err = get_users_worksheet()
-    if ws is None:
-        return False, f"Could not connect to Users Database: {err}"
-    
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    new_user_row = [username.strip(), password.strip(), full_name.strip(), "Staff", "Pending", now_str, now_str]
-    try:
-        ws.append_row(new_user_row)
-        return True, "Registration successful! Awaiting Admin approval in Central War Room."
-    except Exception as e:
-        return False, f"Error saving registration: {e}"
-
-def update_user_status_cloud(username, new_status):
-    ws, err = get_users_worksheet()
-    if ws is None:
-        return False
-    try:
-        data = ws.get_all_values()
-        header = data[0]
-        u_idx = header.index("Username")
-        s_idx = header.index("Status")
-        for i, row in enumerate(data[1:], start=2):
-            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
-                ws.update_cell(i, s_idx + 1, new_status)
-                return True
-        return False
-    except Exception:
-        return False
-
-def reset_user_password_cloud(username, new_password):
-    ws, err = get_users_worksheet()
-    if ws is None:
-        return False
-    try:
-        data = ws.get_all_values()
-        header = data[0]
-        u_idx = header.index("Username")
-        p_idx = header.index("Password")
-        for i, row in enumerate(data[1:], start=2):
-            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
-                ws.update_cell(i, p_idx + 1, new_password)
-                return True
-        return False
-    except Exception:
-        return False
-
-def delete_user_cloud(username):
-    ws, err = get_users_worksheet()
-    if ws is None:
-        return False
-    try:
-        data = ws.get_all_values()
-        header = data[0]
-        u_idx = header.index("Username")
-        for i, row in enumerate(data[1:], start=2):
-            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
-                ws.delete_rows(i)
-                return True
-        return False
-    except Exception:
-        return False
-
-def update_user_last_active(username):
-    ws, err = get_users_worksheet()
-    if ws is None:
-        return
-    try:
-        data = ws.get_all_values()
-        header = data[0]
-        u_idx = header.index("Username")
-        act_idx = header.index("Last Active")
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        for i, row in enumerate(data[1:], start=2):
-            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
-                ws.update_cell(i, act_idx + 1, now_str)
-                break
-    except Exception:
-        pass
-
-def is_user_online(last_active_str):
-    if not last_active_str or pd.isna(last_active_str):
-        return False, "Never"
-    try:
-        dt = datetime.strptime(str(last_active_str).strip(), "%Y-%m-%d %H:%M:%S")
-        if datetime.now() - dt <= timedelta(minutes=15):
-            return True, "Active now"
-        return False, dt.strftime("%d %b, %I:%M %p")
-    except Exception:
-        return False, str(last_active_str)
-
-# Pre-Widget Safe Session Reset
+# Safe Pre-Widget Session Cleanup
 if st.session_state.get("clear_form_trigger", False):
     st.session_state["inp_app_id"] = ""
     st.session_state["inp_name"] = ""
@@ -661,6 +552,268 @@ JURISDICTION_DATA = {
     }
 }
 
+# Auto-Detection Rule: Search any text/OCR slip against all districts, mandals, villages
+def auto_detect_jurisdiction(full_text, hint_district=""):
+    full_text_lower = full_text.lower()
+    
+    # 1. District identification
+    matched_district = None
+    if hint_district:
+        for d in JURISDICTION_DATA.keys():
+            if d.lower() in hint_district.lower() or hint_district.lower() in d.lower():
+                matched_district = d
+                break
+
+    if not matched_district:
+        for d in JURISDICTION_DATA.keys():
+            if re.search(r'\b' + re.escape(d.lower()) + r'\b', full_text_lower):
+                matched_district = d
+                break
+
+    if not matched_district:
+        matched_district = "Khammam"
+
+    # 2. Mandal identification within matched district (or global search if needed)
+    matched_mandal = None
+    for m in JURISDICTION_DATA[matched_district].keys():
+        clean_m = re.sub(r'\(.*?\)', '', m).strip().lower()
+        if len(clean_m) > 3 and clean_m in full_text_lower:
+            matched_mandal = m
+            break
+
+    if not matched_mandal:
+        # Cross-search all mandals across all districts
+        for d, m_dict in JURISDICTION_DATA.items():
+            for m in m_dict.keys():
+                clean_m = re.sub(r'\(.*?\)', '', m).strip().lower()
+                if len(clean_m) > 3 and clean_m in full_text_lower:
+                    matched_district = d
+                    matched_mandal = m
+                    break
+            if matched_mandal:
+                break
+
+    if not matched_mandal:
+        available_m = sorted(list(JURISDICTION_DATA[matched_district].keys()))
+        matched_mandal = available_m[0]
+
+    # 3. Revenue Village / Ward identification
+    matched_village = None
+    for v in JURISDICTION_DATA[matched_district][matched_mandal]:
+        clean_v = re.sub(r'\(.*?\)', '', v).strip().lower()
+        if len(clean_v) > 3 and clean_v in full_text_lower:
+            matched_village = v
+            break
+
+    if not matched_village:
+        matched_village = sorted(JURISDICTION_DATA[matched_district][matched_mandal])[0]
+
+    return matched_district, matched_mandal, matched_village
+
+# Quick IP Geolocation Fallback
+def fetch_device_location():
+    try:
+        r = requests.get("https://ipapi.co/json/", timeout=3)
+        if r.status_code == 200:
+            data = r.json()
+            city = data.get("city", "")
+            region = data.get("region", "")
+            return f"{city}, {region}".strip(", ")
+    except Exception:
+        pass
+    return None
+
+# ==============================================================================
+# PERMANENT GOOGLE SHEETS CONNECTOR (VOTERS & USERS)
+# ==============================================================================
+@st.cache_resource(ttl=300)
+def get_google_sheet_client():
+    scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
+    creds = None
+    if "gcp_service_account" in st.secrets:
+        creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
+    elif os.path.exists("service_account.json"):
+        creds = Credentials.from_service_account_file("service_account.json", scopes=scopes)
+    else:
+        return None, "Missing credentials file or Streamlit Cloud Secrets."
+
+    try:
+        gc = gspread.authorize(creds)
+        spreadsheet = gc.open_by_key(SHEET_ID)
+        return spreadsheet, None
+    except Exception as e:
+        return None, str(e)
+
+def get_voter_worksheet():
+    sp, err = get_google_sheet_client()
+    if err:
+        return None, err
+    try:
+        ws = sp.sheet1
+        rows = ws.get_all_values()
+        if not rows or rows[0] != VOTER_HEADERS:
+            if not rows:
+                ws.append_row(VOTER_HEADERS)
+            else:
+                ws.insert_row(VOTER_HEADERS, index=1)
+        return ws, None
+    except Exception as ex:
+        return None, str(ex)
+
+def get_users_worksheet():
+    sp, err = get_google_sheet_client()
+    if err:
+        return None, err
+    try:
+        try:
+            ws = sp.worksheet("Users")
+        except gspread.exceptions.WorksheetNotFound:
+            ws = sp.add_worksheet(title="Users", rows="500", cols="10")
+            ws.append_row(USER_HEADERS)
+            ws.append_row([
+                "admin", "Admin@123", "BRS Central War Room", "Admin", 
+                "Approved", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            ])
+        
+        rows = ws.get_all_values()
+        if not rows or rows[0] != USER_HEADERS:
+            if not rows:
+                ws.append_row(USER_HEADERS)
+            else:
+                ws.insert_row(USER_HEADERS, index=1)
+        return ws, None
+    except Exception as ex:
+        return None, str(ex)
+
+# ==============================================================================
+# PERMANENT CLOUD AUTHENTICATION & VOLUNTEER CONTROLLER
+# ==============================================================================
+def load_all_users_from_cloud():
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return pd.DataFrame(columns=USER_HEADERS)
+    try:
+        data = ws.get_all_values()
+        if len(data) > 1:
+            df = pd.DataFrame(data[1:], columns=data[0])
+            return df
+        return pd.DataFrame(columns=USER_HEADERS)
+    except Exception:
+        return pd.DataFrame(columns=USER_HEADERS)
+
+def verify_cloud_user(username, password):
+    df = load_all_users_from_cloud()
+    if df.empty or "Username" not in df.columns:
+        if username == "admin" and password == "Admin@123":
+            return ("BRS Central War Room", "Admin", "Approved")
+        return None
+    
+    match = df[(df["Username"].str.strip().str.lower() == username.strip().lower()) & 
+               (df["Password"] == password)]
+    
+    if not match.empty:
+        row = match.iloc[0]
+        update_user_last_active(row["Username"])
+        return (row["Full Name"], row["Role"], row["Status"])
+    return None
+
+def register_cloud_user(username, password, full_name):
+    df = load_all_users_from_cloud()
+    if not df.empty and "Username" in df.columns:
+        if username.strip().lower() in df["Username"].str.strip().str.lower().values:
+            return False, "Username already exists. Please choose a different one."
+    
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False, f"Could not connect to Users Database: {err}"
+    
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    new_user_row = [username.strip(), password.strip(), full_name.strip(), "Staff", "Pending", now_str, now_str]
+    try:
+        ws.append_row(new_user_row)
+        return True, "Registration successful! Awaiting Admin approval in Central War Room."
+    except Exception as e:
+        return False, f"Error saving registration: {e}"
+
+def update_user_status_cloud(username, new_status):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        s_idx = header.index("Status")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.update_cell(i, s_idx + 1, new_status)
+                return True
+        return False
+    except Exception:
+        return False
+
+def reset_user_password_cloud(username, new_password):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        p_idx = header.index("Password")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.update_cell(i, p_idx + 1, new_password)
+                return True
+        return False
+    except Exception:
+        return False
+
+def delete_user_cloud(username):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return False
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.delete_rows(i)
+                return True
+        return False
+    except Exception:
+        return False
+
+def update_user_last_active(username):
+    ws, err = get_users_worksheet()
+    if ws is None:
+        return
+    try:
+        data = ws.get_all_values()
+        header = data[0]
+        u_idx = header.index("Username")
+        act_idx = header.index("Last Active")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for i, row in enumerate(data[1:], start=2):
+            if len(row) > u_idx and row[u_idx].strip().lower() == username.strip().lower():
+                ws.update_cell(i, act_idx + 1, now_str)
+                break
+    except Exception:
+        pass
+
+def is_user_online(last_active_str):
+    if not last_active_str or pd.isna(last_active_str):
+        return False, "Never"
+    try:
+        dt = datetime.strptime(str(last_active_str).strip(), "%Y-%m-%d %H:%M:%S")
+        if datetime.now() - dt <= timedelta(minutes=15):
+            return True, "Active now"
+        return False, dt.strftime("%d %b, %I:%M %p")
+    except Exception:
+        return False, str(last_active_str)
+
 # Multi-Key Rotation Pool Retriever
 def get_configured_api_keys():
     keys = []
@@ -821,9 +974,11 @@ Extract these exact fields as JSON:
   "relation_name": "Father / Husband Name",
   "house_number": "House Number",
   "mlc_constituency": "Warangal-Khammam-Nalgonda",
-  "district_name": "District Name",
+  "district_name": "District Name (e.g. Khammam, Warangal, Nalgonda)",
+  "mandal_name": "Mandal if visible on receipt",
+  "village_name": "Revenue Village or Ward if visible",
   "current_status": "Submitted",
-  "ocr_full_text": "text preview"
+  "ocr_full_text": "all readable text"
 }"""
 
     payload = {
@@ -884,7 +1039,7 @@ def parse_with_offline_ocr(file_bytes):
     except Exception as ex:
         return {}, "", str(ex)
 
-# Universal Multi-Device Router
+# Universal Multi-Device Router with Auto-Location Hook
 def extract_universal_document(uploaded_file, file_bytes, api_keys):
     filename = uploaded_file.name.lower() if hasattr(uploaded_file, 'name') else "image.jpg"
 
@@ -939,7 +1094,7 @@ for k, default_val in widget_keys.items():
         st.session_state[k] = default_val
 
 # ==============================================================================
-# AUTHENTICATION SCREEN (BACKED BY PERMANENT GOOGLE SHEETS)
+# AUTHENTICATION SCREEN
 # ==============================================================================
 if not st.session_state.logged_in:
     render_top_poster()
@@ -989,9 +1144,9 @@ if not st.session_state.logged_in:
         <div class="portal-info-box">
             <h4>🌸 భారత రాష్ట్ర సమితి (BRS) — War Room Console</h4>
             <p><strong>Warangal – Khammam – Nalgonda Graduate MLC Constituency</strong></p>
-            <p style="margin-top: 6px; color: #475569;">
+            <p style="margin-top: 6px;">
                 🔍 <strong>Fast 1-Second Auto Scanner:</strong><br>
-                Upload any Form-18 PDF, WhatsApp screenshot, or phone photo. Data immediately auto-fills into the dialogue boxes.
+                Upload any Form-18 PDF, WhatsApp screenshot, or phone photo. Location and voter fields auto-fill automatically.
             </p>
         </div>
         """, unsafe_allow_html=True)
@@ -1029,7 +1184,7 @@ with st.sidebar:
 
 render_top_poster()
 
-# Top Tab Navigation (Includes new dedicated Admin Volunteer Control Room)
+# Top Tab Navigation
 if st.session_state.role == "Admin":
     main_tab1, main_tab2, main_tab3 = st.tabs([
         "📥 Data Ingestion & Form-18 Processing", 
@@ -1040,7 +1195,7 @@ else:
     main_tab1 = st.container()
 
 # ==============================================================================
-# TAB 1: FORM-18 ENTRY
+# TAB 1: FORM-18 ENTRY & AUTO-LOCATION PIPELINE
 # ==============================================================================
 with main_tab1:
     upload_col, data_col = st.columns([1, 1.25], gap="large")
@@ -1051,7 +1206,7 @@ with main_tab1:
             <div class="lens-icon-badge">⚡</div>
             <div>
                 <div class="lens-title">Instant Form-18 Scanner</div>
-                <div class="lens-desc">Ultra-Fast Autofill: PDFs (< 0.1s) & Photos / JPEGs (1s)</div>
+                <div class="lens-desc">Auto-Extracts Voter Details & Auto-Detects Jurisdiction Location</div>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -1079,7 +1234,7 @@ with main_tab1:
             current_hash = hashlib.md5(target_bytes).hexdigest()
 
             if st.session_state["last_file_hash"] != current_hash:
-                with st.spinner("⚡ Extracting data directly to dialogue boxes..."):
+                with st.spinner("⚡ Extracting voter data & fetching location..."):
                     extracted_info, raw_ocr, engine_used, err_detail = extract_universal_document(target_file_obj, target_bytes, configured_keys)
 
                     if extracted_info.get("application_id") or extracted_info.get("applicant_name"):
@@ -1091,15 +1246,14 @@ with main_tab1:
                         st.session_state["inp_mlc"] = str(extracted_info.get("mlc_constituency", "")) or "Warangal-Khammam-Nalgonda"
                         st.session_state["inp_status"] = str(extracted_info.get("current_status", "Submitted"))
                         
-                        detected_dist = str(extracted_info.get("district_name", "")).strip().lower()
-                        for d_name in list(JURISDICTION_DATA.keys()):
-                            if d_name.lower() in detected_dist or detected_dist in d_name.lower():
-                                st.session_state["sel_district"] = d_name
-                                available_m = sorted(list(JURISDICTION_DATA[d_name].keys()))
-                                st.session_state["sel_mandal"] = available_m[0]
-                                available_v = sorted(JURISDICTION_DATA[d_name][available_m[0]]) + ["Other / Enter Manually"]
-                                st.session_state["sel_village"] = available_v[0]
-                                break
+                        # AUTOMATIC DEEP LOCATION FETCHING
+                        hint_dist = str(extracted_info.get("district_name", "")).strip()
+                        search_corpus = f"{hint_dist} {extracted_info.get('mandal_name', '')} {extracted_info.get('village_name', '')} {raw_ocr}"
+                        det_district, det_mandal, det_village = auto_detect_jurisdiction(search_corpus, hint_dist)
+
+                        st.session_state["sel_district"] = det_district
+                        st.session_state["sel_mandal"] = det_mandal
+                        st.session_state["sel_village"] = det_village
 
                         st.session_state["lens_detected_raw"] = raw_ocr
                         st.session_state["last_file_hash"] = current_hash
@@ -1111,6 +1265,7 @@ with main_tab1:
         if st.session_state["inp_app_id"]:
             engine_label = st.session_state.get("last_engine", "Extracted")
             st.success(f"✅ **{engine_label}**: Autofilled **{st.session_state['inp_name']}** (`{st.session_state['inp_app_id']}`)")
+            st.caption(f"📍 **Auto-Detected Location:** `{st.session_state['sel_district']}` ➜ `{st.session_state['sel_mandal']}` ➜ `{st.session_state['sel_village']}`")
             
             if st.session_state["lens_detected_raw"]:
                 with st.expander("📋 Lens Detected Raw Text"):
@@ -1135,7 +1290,23 @@ with main_tab1:
         status = c7.text_input("Status", key="inp_status")
 
         st.markdown("---")
-        st.markdown("##### 📍 Tag Jurisdiction (Instant Sync)")
+        
+        # Jurisdiction Header with Quick Live Location Action
+        j_col1, j_col2 = st.columns([1.6, 1])
+        with j_col1:
+            st.markdown("##### 📍 Tag Jurisdiction (Auto-Fetched)")
+        with j_col2:
+            if st.button("📍 Fetch Device Location", use_container_width=True):
+                dev_loc = fetch_device_location()
+                if dev_loc:
+                    st.toast(f"Detected Area: {dev_loc}")
+                    d_d, d_m, d_v = auto_detect_jurisdiction(dev_loc)
+                    st.session_state["sel_district"] = d_d
+                    st.session_state["sel_mandal"] = d_m
+                    st.session_state["sel_village"] = d_v
+                    st.rerun()
+                else:
+                    st.caption("Location detection unavailable.")
         
         all_districts = list(JURISDICTION_DATA.keys())
         if st.session_state["sel_district"] not in all_districts:
@@ -1190,7 +1361,7 @@ with main_tab1:
         save_btn = st.button("🚗 Save & Submit to BRS Voter Database", use_container_width=True)
         st.markdown('</div>', unsafe_allow_html=True)
 
-        # 📲 1-Click WhatsApp Confirmation
+        # 📲 1-Click WhatsApp Voter Confirmation Card
         if st.session_state.get("last_saved_voter"):
             voter = st.session_state["last_saved_voter"]
             v_name = voter.get("name", "")
@@ -1304,7 +1475,7 @@ if st.session_state.role == "Admin":
 
                     st.divider()
 
-                    # Gemini AI Add-on: Demographics & Gender Breakdown
+                    # Demographic Insights Card
                     st.subheader("🎯 Voter Demographic Insights")
                     demo_col1, demo_col2 = st.columns([1, 1.4])
                     with demo_col1:
@@ -1384,12 +1555,10 @@ if st.session_state.role == "Admin":
         if users_df.empty or "Username" not in users_df.columns:
             st.warning("No volunteer accounts found in Google Sheets.")
         else:
-            # 1. Quick Filter & Overview Cards
             total_volunteers = len(users_df)
             approved_count = len(users_df[users_df["Status"] == "Approved"])
             pending_count = len(users_df[users_df["Status"] == "Pending"])
             
-            # Check online count
             online_count = 0
             online_statuses = {}
             for _, u_row in users_df.iterrows():
@@ -1406,7 +1575,6 @@ if st.session_state.role == "Admin":
 
             st.divider()
 
-            # 2. Volunteer Roster with Live Status, Credentials & Action Controls
             st.subheader("📋 Volunteer Roster & Credentials")
 
             status_filter = st.radio(
@@ -1442,15 +1610,15 @@ if st.session_state.role == "Admin":
                         <div class="volunteer-admin-card">
                             <div style="display:flex; justify-content:space-between; align-items:center;">
                                 <div>
-                                    <span style="font-size:16px; font-weight:800; color:#880E4F;">{f_name}</span>
-                                    <span style="font-size:13px; color:#475569; margin-left:8px;">(@{u_name})</span>
+                                    <span style="font-size:16px; font-weight:800; color:var(--label-color);">{f_name}</span>
+                                    <span style="font-size:13px; color:var(--text-sub); margin-left:8px;">(@{u_name})</span>
                                 </div>
                                 <div>
                                     <span style="font-size:13px; font-weight:700; margin-right:12px;">{status_badge}</span>
                                     <span style="font-size:13px; font-weight:700; color:{'#2E7D32' if u_status == 'Approved' else '#E65100'};">{approval_badge}</span>
                                 </div>
                             </div>
-                            <div style="margin-top:8px; font-size:13px; color:#334155;">
+                            <div style="margin-top:8px; font-size:13px; color:var(--text-main);">
                                 🔑 <strong>Password:</strong> <code>{u_pass}</code> | <strong>Role:</strong> {u_row.get('Role', 'Staff')} | <strong>Enrolled:</strong> {u_row.get('Created At', 'N/A')}
                             </div>
                         </div>
@@ -1488,7 +1656,6 @@ if st.session_state.role == "Admin":
                                         st.rerun()
 
                         with ac4:
-                            # 1-Click WhatsApp Credentials Dispatch
                             dispatch_msg = (
                                 f"🌸 *BRS War Room Console — Login Credentials*\n\n"
                                 f"నమస్కారం {f_name} గారు,\n"
@@ -1503,7 +1670,7 @@ if st.session_state.role == "Admin":
 
             st.divider()
 
-            # 3. Add Volunteer Directly (Admin Bypass)
+            # Direct Volunteer Enrollment
             st.subheader("➕ Direct Volunteer Enrollment (Admin)")
             with st.form("admin_create_volunteer_form"):
                 ca1, ca2, ca3 = st.columns(3)
