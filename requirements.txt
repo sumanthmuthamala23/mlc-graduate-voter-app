@@ -1,7 +1,9 @@
 streamlit
 pymupdf
+opencv-python-headless
 pytesseract
 pillow
 numpy
 pandas
 openpyxl
+requests
