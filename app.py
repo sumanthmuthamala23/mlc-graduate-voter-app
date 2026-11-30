@@ -146,7 +146,7 @@ TARGET_COLUMNS = [
 ]
 
 # ==============================================================================
-# API KEY POOL RETRIEVER (LOADS ALL 5 KEYS FROM STREAMLIT SECRETS)
+# API KEY POOL RETRIEVER
 # ==============================================================================
 def get_api_keys() -> list:
     keys = []
@@ -177,7 +177,7 @@ def get_api_keys() -> list:
     return out
 
 # ==============================================================================
-# STRICT ENGLISH SANITIZATION (EXCLUDES TELUGU, PS.NO., AND SL.NO.)
+# STRICT ENGLISH SANITIZATION (EXCLUDES TELUGU, BORDER NOISE, PS.NO. & SL.NO.)
 # ==============================================================================
 def clean_epic_only(raw_val: str) -> str:
     if not raw_val:
@@ -233,8 +233,11 @@ def filter_pure_english(raw_text: str, is_name: bool = False) -> str:
                     continue
                 if len(w_clean) == 1 and w_clean not in ['B', 'K', 'M', 'N', 'P', 'R', 'S', 'V']:
                     continue
-                # Reject address bleed words if any appear at the right edge
-                if w_clean.lower() in ['colony', 'bazar', 'street', 'road', 'main', 'village', 'thanda']:
+                # Strip address edge-bleed tokens (e.g. Sc, Str, Hno, Pur, Col, Baz)
+                if w_clean.lower() in [
+                    'colony', 'bazar', 'street', 'road', 'main', 'village', 'thanda',
+                    'hno', 'sc', 'st', 'bc', 'oc', 'str', 'col', 'baz', 'pur', 'cc', 'ba', 'pu', 'hn'
+                ]:
                     continue
             else:
                 if re.search(r'[\)\(\]\[\{\}\~\`\@\#\$\%\^\*\=\+]', w_clean):
@@ -252,7 +255,8 @@ def filter_pure_english(raw_text: str, is_name: bool = False) -> str:
         if clean_words:
             valid_lines.append(" ".join(clean_words))
 
-    return re.sub(r'\s+', ' ', " ".join(valid_lines)).strip()
+    result = re.sub(r'\s+', ' ', " ".join(valid_lines)).strip()
+    return result
 
 def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     if forced_sl is not None:
@@ -264,6 +268,8 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
         sl_num = int(sl_digits)
 
     name = filter_pure_english(rec.get("Name of Elector", ""), is_name=True)
+    if not name:
+        return None
 
     rel_raw = str(rec.get("Name of Father / Mother / Husband", ""))
     rel_type = ""
@@ -326,7 +332,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     }
 
 # ==============================================================================
-# ENGINE 1: PARALLEL MULTI-KEY GEMINI VISION (ROTATES ALL 5 KEYS AT ONCE)
+# ENGINE 1: PARALLEL MULTI-KEY GEMINI VISION
 # ==============================================================================
 def extract_batch_with_gemini(page_images_b64: list, assigned_key: str):
     if not assigned_key or not page_images_b64:
@@ -405,7 +411,7 @@ Rules:
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: DETERMINISTIC 4-ROW-PER-PAGE OCR (ZERO SKIPPED SERIAL NUMBERS)
+# ENGINE 2: DETERMINISTIC 4-ROW-PER-PAGE OCR (PROCESSES ALL PAGES TO THE END)
 # ==============================================================================
 def detect_outer_table_box(gray_np: np.ndarray):
     h, w = gray_np.shape
@@ -431,8 +437,8 @@ def detect_outer_table_box(gray_np: np.ndarray):
 
     return x_left, y_top, x_right, y_bot
 
-def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int, max_expected_sl: int) -> list:
-    """Extracts all 4 rows on the page using deterministic Sl.No. = (page - 2)*4 + row_index."""
+def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int) -> list:
+    """Extracts all populated rows on the page (up to 4) with deterministic Sl.No. = (page - 2)*4 + row_index."""
     pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
     gray_np = np.array(pil_img)
 
@@ -440,8 +446,8 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int, ma
     tw = x_right - x_left
     th = y_bot - y_top
 
-    # Tightened column boundaries so Address never bleeds into Relation Name
-    col_rel = [0.000, 0.043, 0.175, 0.300, 0.483, 0.581, 0.673, 0.754, 0.820, 0.925]
+    # Exact column boundaries inside the outer table border (prevents right-edge bleed into Relation Name)
+    col_rel = [0.000, 0.043, 0.174, 0.295, 0.483, 0.581, 0.673, 0.754, 0.820, 0.925]
     x_cols = [x_left + int(r * tw) for r in col_rel]
 
     body_top = y_top + int(0.172 * th)
@@ -450,8 +456,6 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int, ma
     records = []
     for r_i in range(4):
         expected_sl = (page_num_1indexed - 2) * 4 + (r_i + 1)
-        if max_expected_sl > 0 and expected_sl > max_expected_sl:
-            break
 
         ry1 = int(body_top + r_i * row_h) + 4
         ry2 = int(body_top + (r_i + 1) * row_h) - 4
@@ -460,21 +464,19 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int, ma
             continue
 
         def read_zone(c_idx: int, y_start_frac: float, y_end_frac: float) -> str:
-            cx1 = x_cols[c_idx] + 5
-            cx2 = x_cols[c_idx + 1] - 5
+            cx1 = x_cols[c_idx] + 6
+            cx2 = x_cols[c_idx + 1] - 6
             zy1 = ry1 + int(rh * y_start_frac)
             zy2 = ry1 + int(rh * y_end_frac)
             crop = ImageOps.expand(pil_img.crop((cx1, zy1, cx2, zy2)), border=8, fill=255)
             crop = ImageEnhance.Contrast(crop).enhance(2.2)
             return pytesseract.image_to_string(crop, lang="eng", config="--psm 6").strip()
 
-        # Col 1: Name of Elector
+        # Col 1: Name of Elector (if blank, this slot is empty on the final page)
         name_raw = read_zone(1, 0.0, 0.38)
         if not filter_pure_english(name_raw, is_name=True):
             name_raw = read_zone(1, 0.0, 0.48)
-
-        # If on the last page and row is genuinely blank (no name & no expected_sl bound), skip
-        if max_expected_sl == 0 and not filter_pure_english(name_raw, is_name=True):
+        if not filter_pure_english(name_raw, is_name=True):
             continue
 
         # Col 2: Relation Name + Tag
@@ -513,14 +515,14 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int, ma
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR (PAGE 2 TO LAST PAGE, 100% SERIAL COVERAGE)
+# MASTER EXTRACTION ORCHESTRATOR (PAGE 2 TO LAST PAGE — EXTRACTS ALL ROWS)
 # ==============================================================================
 def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
 
-    # Extract Cover Page (Page 1) Summary Metadata including Expected Total Voters
-    part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A", "Expected Total": 0}
+    # Extract Cover Page (Page 1) Summary Metadata
+    part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
     if total_pages > 0:
         p1_text = doc[0].get_text() or ""
         if len(p1_text.strip()) < 30:
@@ -537,16 +539,6 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
         if dist_m:
             part_info["District"] = dist_m.group(1).strip().split('\n')[0]
 
-        # Extract Total voters count from Polling Station Summary table on Page 1
-        nums_summary = re.findall(r'\b(\d{1,3}(?:,\d{3})*|\d{2,4})\b', p1_text)
-        valid_counts = [int(n.replace(',', '')) for n in nums_summary if 50 <= int(n.replace(',', '')) <= 5000]
-        # Exclude year 2026 and Part No
-        part_int = int(part_info["Part No"]) if part_info["Part No"].isdigit() else -1
-        voter_totals = [v for v in valid_counts if v not in [2026, 2025, 2024, part_int]]
-        if voter_totals:
-            part_info["Expected Total"] = max(voter_totals)
-
-    expected_total = part_info["Expected Total"]
     start_idx = 1 if total_pages > 1 else 0
     target_indices = list(range(start_idx, total_pages))
 
@@ -570,8 +562,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
             assigned_key = api_keys[b_i % len(api_keys)]
             batches.append((b64_list, assigned_key))
 
-        # Test first batch to verify if keys are accepted by Vertex/Gemini endpoint
-        first_rows, first_err = extract_batch_with_gemini(batches[0][0], batches[0][1])
+        first_rows, _ = extract_batch_with_gemini(batches[0][0], batches[0][1])
         if first_rows:
             engine_used = f"Parallel Gemini Vision ({len(api_keys)} Keys)"
             for r in first_rows:
@@ -591,17 +582,13 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
                             f"⚡ [{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)..."
                         )
 
-    # Step B: Deterministic 4-Row Gap-Filler (Fills any missing Sl.No. 1..Expected_Total with 0 gaps)
+    # Step B: Deterministic 4-Row Full Sweep (Processes EVERY page from Page 2 to Last Page)
     for step_i, p_idx in enumerate(target_indices):
         p_num_1 = p_idx + 1
-        needed_sls = [
-            (p_num_1 - 2) * 4 + (r_i + 1)
-            for r_i in range(4)
-            if (expected_total == 0 or ((p_num_1 - 2) * 4 + (r_i + 1)) <= expected_total)
-        ]
+        needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
         if any(sl not in records_by_sl for sl in needed_sls):
             pix = doc[p_idx].get_pixmap(dpi=200, colorspace=fitz.csGRAY)
-            page_rows = extract_page_deterministic(pix.tobytes("png"), p_num_1, expected_total)
+            page_rows = extract_page_deterministic(pix.tobytes("png"), p_num_1)
             for r in page_rows:
                 if r["Sl.No."] not in records_by_sl:
                     records_by_sl[r["Sl.No."]] = r
