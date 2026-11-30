@@ -1,7 +1,7 @@
 streamlit
-pdfplumber
 pymupdf
 pytesseract
 pillow
+numpy
 pandas
 openpyxl
