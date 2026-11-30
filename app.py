@@ -145,7 +145,7 @@ TARGET_COLUMNS = [
 ]
 
 # ==============================================================================
-# API KEY POOL RETRIEVER
+# API KEY POOL RETRIEVER (SUPPORTS BOTH AQ.Ab... AND AIzaSy... KEYS)
 # ==============================================================================
 def get_api_keys() -> list:
     keys = []
@@ -169,13 +169,14 @@ def get_api_keys() -> list:
     seen = set()
     out = []
     for k in keys:
-        if len(k) > 15 and k not in seen:
-            seen.add(k)
-            out.append(k)
+        clean_k = k.strip().replace('"', '').replace("'", "")
+        if len(clean_k) > 15 and clean_k not in seen:
+            seen.add(clean_k)
+            out.append(clean_k)
     return out
 
 # ==============================================================================
-# TEXT & FIELD SANITIZATION (STRICT ENGLISH, NO PS.NO. OR SL.NO.)
+# STRICT ENGLISH SANITIZATION (EXCLUDES ALL TELUGU, PS.NO., AND SL.NO.)
 # ==============================================================================
 def clean_epic_only(raw_val: str) -> str:
     if not raw_val:
@@ -209,35 +210,52 @@ def clean_epic_only(raw_val: str) -> str:
         return f"{epic_no} ({ac_name})"
     return epic_no or ac_name
 
-def filter_english_lines(raw_text: str, is_name: bool = False) -> str:
+def filter_pure_english(raw_text: str, is_name: bool = False) -> str:
     if not raw_text:
         return ""
     txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
     txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
-    valid = []
+
+    valid_lines = []
     for line in txt.split('\n'):
-        line = re.sub(r'^[\|\[\]\{\}\/\\]+|[\|\[\]\{\}\/\\]+$', '', line).strip()
-        line = re.sub(r'^[Il1\|]\s+|\s+[Il1\|]$', '', line).strip()
+        line = re.sub(r'^[\|\[\]\{\}\/\\\-\.\,\:]+|[\|\[\]\{\}\/\\]+$', '', line).strip()
         if not line:
             continue
-        if is_name:
-            alpha = [c for c in line if c.isalpha()]
-            if not alpha:
+
+        clean_words = []
+        for w in line.split():
+            w_clean = re.sub(r'^[^\w]+|[^\w\-\/\.\,\(\)]+$', '', w)
+            if not w_clean:
                 continue
-            upper_ratio = sum(1 for c in alpha if c.isupper()) / len(alpha)
-            if len(alpha) >= 2 and upper_ratio >= 0.18:
-                valid.append(line)
-        else:
-            if len(line) >= 2:
-                valid.append(line)
-    return re.sub(r'\s+', ' ', " ".join(valid)).strip()
+            if is_name:
+                if not re.match(r'^[A-Z][a-zA-Z\.]*$', w_clean):
+                    continue
+                if len(w_clean) == 1 and w_clean not in ['B', 'K', 'M', 'N', 'P', 'R', 'S', 'V']:
+                    continue
+            else:
+                if re.search(r'[\)\(\]\[\{\}\~\`\@\#\$\%\^\*\=\+]', w_clean):
+                    continue
+                alpha = [c for c in w_clean if c.isalpha()]
+                if len(alpha) >= 2 and not any(c.isupper() for c in alpha) and not any(c.isdigit() for c in w_clean):
+                    if w_clean.lower() not in [
+                        'and', 'of', 'in', 'at', 'to', 'no', 'st', 'rd', 'nd', 'th',
+                        'near', 'opp', 'road', 'street', 'colony', 'village', 'post',
+                        'mandal', 'dist', 'bazar', 'main'
+                    ]:
+                        continue
+            clean_words.append(w_clean)
+
+        if clean_words:
+            valid_lines.append(" ".join(clean_words))
+
+    return re.sub(r'\s+', ' ', " ".join(valid_lines)).strip()
 
 def sanitize_record(rec: dict) -> dict:
     sl_digits = re.sub(r'\D', '', str(rec.get("Sl.No.", "")))
     if not sl_digits:
         return None
 
-    name = filter_english_lines(rec.get("Name of Elector", ""), is_name=True)
+    name = filter_pure_english(rec.get("Name of Elector", ""), is_name=True)
     if not name:
         return None
 
@@ -247,13 +265,13 @@ def sanitize_record(rec: dict) -> dict:
     if m_rel:
         rel_type = m_rel.group(1).capitalize()
         rel_raw = re.sub(r'\b(Father|Mother|Husband|Wife|Other)\b', '', rel_raw, flags=re.IGNORECASE)
-    rel_name = filter_english_lines(rel_raw, is_name=True)
+    rel_name = filter_pure_english(rel_raw, is_name=True)
     rel = f"{rel_name} ({rel_type})" if (rel_type and rel_name) else rel_name
 
-    addr = filter_english_lines(rec.get("Address", ""), is_name=False)
-    qual = filter_english_lines(rec.get("Qualification", ""), is_name=False)
-    occ = filter_english_lines(rec.get("Occupation", ""), is_name=False)
-    dob = filter_english_lines(rec.get("Date of Birth", ""), is_name=False)
+    addr = filter_pure_english(rec.get("Address", ""), is_name=False)
+    qual = filter_pure_english(rec.get("Qualification", ""), is_name=False)
+    occ = filter_pure_english(rec.get("Occupation", ""), is_name=False)
+    dob = str(rec.get("Date of Birth", "")).strip()
     gen = str(rec.get("Male / Female / Third Gender", "")).lower()
     epic = clean_epic_only(rec.get("EPIC Number of AC (if any)", ""))
 
@@ -302,18 +320,19 @@ def sanitize_record(rec: dict) -> dict:
     }
 
 # ==============================================================================
-# ENGINE 1: GEMINI VISION BATCH EXTRACTOR (WITH STATUS REPORTING & RETRY)
+# ENGINE 1: DUAL-ENDPOINT GEMINI VISION (VERTEX AQ.Ab... + AI STUDIO AIzaSy...)
 # ==============================================================================
 def extract_batch_with_gemini(page_images_b64: list, api_keys: list):
     if not api_keys or not page_images_b64:
         return [], "No API Keys"
 
-    prompt = """Extract ALL voter rows from these Telangana Graduate Constituency Electoral Roll table pages into a JSON array.
+    prompt = """Extract ALL 4 voter rows per page from these Telangana Graduate Constituency Electoral Roll pages into a JSON array.
 Rules:
-1. Extract ONLY the ENGLISH text for each field. Completely ignore Telugu script.
-2. For 'Name of Father / Mother / Husband', format as: "English Name (Father)" or "(Husband)" or "(Mother)" or "(Other)".
-3. For 'EPIC Number of AC (if any)', extract ONLY the EPIC ID and Assembly Constituency (e.g. "SLP0993386 (115-Wyra(ST))"). DO NOT include PS.No. or Sl.No.
-4. Return ONLY a JSON array of objects with these exact keys:
+1. Extract ONLY the ENGLISH text for each field. Completely exclude all Telugu script.
+2. Preserve exact Sl.No. in sequential order (1, 2, 3, 4, ...).
+3. For 'Name of Father / Mother / Husband', format as: "English Name (Father)" or "(Husband)" or "(Mother)" or "(Other)".
+4. For 'EPIC Number of AC (if any)', extract ONLY the EPIC ID and Assembly Constituency (e.g. "SLP0993386 (115-Wyra(ST))"). DO NOT include PS.No. or Sl.No.
+5. Return ONLY a JSON array of objects with these exact keys:
 [
   {
     "Sl.No.": 1,
@@ -333,138 +352,158 @@ Rules:
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64_img}})
 
     payload = {
-        "contents": [{"parts": parts}],
+        "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"response_mime_type": "application/json", "temperature": 0.0}
     }
 
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
     last_err = ""
 
     for key in api_keys:
         clean_k = key.strip()
-        headers = {"x-goog-api-key": clean_k, "Content-Type": "application/json"}
-        for model in models:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={clean_k}"
-            try:
-                res = requests.post(url, headers=headers, json=payload, timeout=35)
-                if res.status_code == 200:
-                    raw_txt = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    m = re.search(r'(\[[\s\S]*\])', raw_txt)
-                    arr = json.loads(m.group(1)) if m else json.loads(raw_txt)
-                    cleaned_rows = []
-                    for item in arr:
-                        s_rec = sanitize_record(item)
-                        if s_rec:
-                            cleaned_rows.append(s_rec)
-                    return cleaned_rows, "OK"
-                elif res.status_code == 429:
-                    last_err = "Rate Limit (429)"
-                    time.sleep(1.5)
+        # Route AQ.Ab... keys to Vertex AI Express endpoint first, then Generative Language fallback
+        if clean_k.startswith("AQ."):
+            endpoints = [
+                f"https://aiplatform.googleapis.com/v1beta1/publishers/google/models/{{model}}:generateContent?key={clean_k}",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{{model}}:generateContent?key={clean_k}"
+            ]
+        else:
+            endpoints = [
+                f"https://generativelanguage.googleapis.com/v1beta/models/{{model}}:generateContent?key={clean_k}"
+            ]
+
+        headers = {
+            "x-goog-api-key": clean_k,
+            "Content-Type": "application/json"
+        }
+
+        for ep_template in endpoints:
+            for model in models:
+                url = ep_template.format(model=model)
+                try:
+                    res = requests.post(url, headers=headers, json=payload, timeout=35)
+                    if res.status_code == 200:
+                        raw_txt = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+                        m = re.search(r'(\[[\s\S]*\])', raw_txt)
+                        arr = json.loads(m.group(1)) if m else json.loads(raw_txt)
+                        cleaned_rows = []
+                        for item in arr:
+                            s_rec = sanitize_record(item)
+                            if s_rec:
+                                cleaned_rows.append(s_rec)
+                        return cleaned_rows, "OK"
+                    elif res.status_code == 429:
+                        last_err = "Rate Limit (429)"
+                        time.sleep(1.5)
+                        continue
+                    else:
+                        last_err = f"HTTP {res.status_code}: {res.text[:100]}"
+                except Exception as e:
+                    last_err = str(e)
                     continue
-                else:
-                    last_err = f"HTTP {res.status_code}"
-                    break
-            except Exception as e:
-                last_err = str(e)
-                continue
 
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: OPENCV MORPHOLOGICAL LINE DETECTOR + TOP-HALF TESSERACT OCR
+# ENGINE 2: CALIBRATED 4-ROW GRID + TOP-38% ENGLISH ZONE OCR FALLBACK
 # ==============================================================================
-def detect_opencv_grid(gray_np: np.ndarray):
+def detect_outer_table_box(gray_np: np.ndarray):
     h, w = gray_np.shape
-    _, thresh = cv2.threshold(gray_np, 165, 255, cv2.THRESH_BINARY_INV)
+    _, thresh = cv2.threshold(gray_np, 170, 255, cv2.THRESH_BINARY_INV)
 
-    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, w // 12), 1))
-    h_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, h_kernel, iterations=2)
-    h_proj = np.where(h_mask.sum(axis=1) > (w * 255 * 0.55))[0]
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(50, w // 8), 1))
+    h_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, h_kernel, iterations=1)
+    h_rows = np.where(h_mask.sum(axis=1) > (w * 255 * 0.50))[0]
 
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(40, h // 10)))
-    v_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, v_kernel, iterations=2)
-    v_proj = np.where(v_mask.sum(axis=0) > (h * 255 * 0.45))[0]
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(50, h // 8)))
+    v_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, v_kernel, iterations=1)
+    v_cols = np.where(v_mask.sum(axis=0) > (h * 255 * 0.40))[0]
 
-    def group_coords(arr, gap=12):
-        if len(arr) == 0:
-            return []
-        groups = [[arr[0]]]
-        for val in arr[1:]:
-            if val - groups[-1][-1] <= gap:
-                groups[-1].append(val)
-            else:
-                groups.append([val])
-        return [int(np.mean(g)) for g in groups]
+    y_top = int(h_rows[0]) if len(h_rows) > 0 else int(0.055 * h)
+    y_bot = int(h_rows[-1]) if len(h_rows) > 0 else int(0.885 * h)
+    x_left = int(v_cols[0]) if len(v_cols) > 0 else int(0.025 * w)
+    x_right = int(v_cols[-1]) if len(v_cols) > 0 else int(0.974 * w)
 
-    return group_coords(v_proj, gap=15), group_coords(h_proj, gap=15)
+    if (y_bot - y_top) < int(0.65 * h):
+        y_top, y_bot = int(0.055 * h), int(0.885 * h)
+    if (x_right - x_left) < int(0.85 * w):
+        x_left, x_right = int(0.025 * w), int(0.974 * w)
 
-def extract_page_opencv_ocr(page_png_bytes: bytes) -> list:
+    return x_left, y_top, x_right, y_bot
+
+def extract_page_calibrated_ocr(page_png_bytes: bytes) -> list:
     pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
-    w, h = pil_img.size
     gray_np = np.array(pil_img)
 
-    x_lines, y_lines = detect_opencv_grid(gray_np)
-    if len(x_lines) < 10:
-        ratios = [0.025, 0.066, 0.193, 0.317, 0.483, 0.576, 0.663, 0.740, 0.803, 0.903, 0.974]
-        x_lines = [int(r * w) for r in ratios]
+    x_left, y_top, x_right, y_bot = detect_outer_table_box(gray_np)
+    tw = x_right - x_left
+    th = y_bot - y_top
 
-    row_boxes = []
-    for i in range(len(y_lines) - 1):
-        if (y_lines[i + 1] - y_lines[i]) > int(h * 0.11):
-            row_boxes.append((y_lines[i], y_lines[i + 1]))
-    if not row_boxes:
-        top, bot = int(0.198 * h), int(0.882 * h)
-        step = (bot - top) // 4
-        row_boxes = [(top + i * step, top + (i + 1) * step) for i in range(4)]
+    col_rel = [0.000, 0.043, 0.177, 0.308, 0.483, 0.581, 0.673, 0.754, 0.820, 0.925]
+    x_cols = [x_left + int(r * tw) for r in col_rel]
+
+    body_top = y_top + int(0.172 * th)
+    row_h = (y_bot - body_top) / 4.0
 
     records = []
-    for (y1, y2) in row_boxes:
-        cy1, cy2 = y1 + 5, y2 - 5
-        if cy2 <= cy1:
+    for r_i in range(4):
+        ry1 = int(body_top + r_i * row_h) + 4
+        ry2 = int(body_top + (r_i + 1) * row_h) - 4
+        rh = ry2 - ry1
+        if rh <= 10:
             continue
 
-        def ocr_box(c_idx, top_frac=0.52):
-            cx1, cx2 = x_lines[c_idx] + 5, x_lines[c_idx + 1] - 5
-            by2 = cy1 + int((cy2 - cy1) * top_frac)
-            crop = ImageOps.expand(pil_img.crop((cx1, cy1, cx2, by2)), border=8, fill=255)
+        def read_zone(c_idx: int, y_start_frac: float, y_end_frac: float) -> str:
+            cx1 = x_cols[c_idx] + 5
+            cx2 = x_cols[c_idx + 1] - 5
+            zy1 = ry1 + int(rh * y_start_frac)
+            zy2 = ry1 + int(rh * y_end_frac)
+            crop = ImageOps.expand(pil_img.crop((cx1, zy1, cx2, zy2)), border=8, fill=255)
             crop = ImageEnhance.Contrast(crop).enhance(2.2)
             return pytesseract.image_to_string(crop, lang="eng", config="--psm 6").strip()
 
-        sl_txt = ocr_box(0, 1.0)
+        sl_txt = read_zone(0, 0.0, 0.55)
         sl_digits = re.sub(r'\D', '', sl_txt)
         if not sl_digits:
             continue
 
-        # In Col 2 (Relation), English name is in top 48% and "Father/Husband" is in bottom 22%
-        rel_top = ocr_box(2, 0.48)
-        cx1, cx2 = x_lines[2] + 5, x_lines[3] - 5
-        rel_bot_crop = ImageOps.expand(pil_img.crop((cx1, cy1 + int((cy2 - cy1) * 0.76), cx2, cy2)), border=8, fill=255)
-        rel_bot = pytesseract.image_to_string(rel_bot_crop, lang="eng", config="--psm 6").strip()
+        name_raw = read_zone(1, 0.0, 0.38)
+        if not filter_pure_english(name_raw, is_name=True):
+            name_raw = read_zone(1, 0.0, 0.46)
+
+        rel_name_raw = read_zone(2, 0.0, 0.38)
+        rel_tag_raw = read_zone(2, 0.76, 0.98)
+        addr_raw = read_zone(3, 0.0, 0.38)
+        qual_raw = read_zone(4, 0.0, 0.45)
+        occ_raw = read_zone(5, 0.0, 0.45)
+        dob_raw = read_zone(6, 0.0, 0.45)
+        gen_raw = read_zone(7, 0.0, 0.45)
+        epic_raw = read_zone(8, 0.0, 0.62)
 
         raw_rec = {
             "Sl.No.": int(sl_digits),
-            "Name of Elector": ocr_box(1, 0.48),
-            "Name of Father / Mother / Husband": f"{rel_top}\n{rel_bot}",
-            "Address": ocr_box(3, 0.48),
-            "Qualification": ocr_box(4, 0.55),
-            "Occupation": ocr_box(5, 0.55),
-            "Date of Birth": ocr_box(6, 0.60),
-            "Male / Female / Third Gender": ocr_box(7, 0.55),
-            "EPIC Number of AC (if any)": ocr_box(8, 0.65)
+            "Name of Elector": name_raw,
+            "Name of Father / Mother / Husband": f"{rel_name_raw}\n{rel_tag_raw}",
+            "Address": addr_raw,
+            "Qualification": qual_raw,
+            "Occupation": occ_raw,
+            "Date of Birth": dob_raw,
+            "Male / Female / Third Gender": gen_raw,
+            "EPIC Number of AC (if any)": epic_raw
         }
         s_rec = sanitize_record(raw_rec)
         if s_rec:
             records.append(s_rec)
+
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR (AUTO-FALLBACK BETWEEN GEMINI & OPENCV)
+# MASTER EXTRACTION ORCHESTRATOR (PAGE 2 TO LAST PAGE)
 # ==============================================================================
 def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
 
-    # Extract Cover Page (Page 1) Summary Metadata
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
     if total_pages > 0:
         p1_text = doc[0].get_text() or ""
@@ -484,11 +523,10 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
 
     start_idx = 1 if total_pages > 1 else 0
     target_indices = list(range(start_idx, total_pages))
-    total_targets = max(1, len(target_indices))
 
     api_keys = get_api_keys()
     all_records = []
-    engine_used = "OpenCV + Tesseract OCR"
+    engine_used = "Calibrated Top-Zone English OCR"
     gemini_active = len(api_keys) > 0
 
     batch_size = 4
@@ -501,7 +539,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
         if gemini_active:
             b64_list = []
             for p_idx in b_idxs:
-                pix = doc[p_idx].get_pixmap(dpi=145, colorspace=fitz.csGRAY)
+                pix = doc[p_idx].get_pixmap(dpi=150, colorspace=fitz.csGRAY)
                 img = Image.open(io.BytesIO(pix.tobytes("png")))
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=82)
@@ -511,15 +549,13 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
             if batch_rows:
                 engine_used = "Gemini Vision AI"
             else:
-                # If API key is invalid or blocked, disable Gemini for remaining batches and fall back seamlessly
-                if "400" in err_msg or "401" in err_msg or "403" in err_msg:
+                if "401" in err_msg or "403" in err_msg:
                     gemini_active = False
 
-        # Automatic Offline OpenCV + Top-Half OCR Fallback if Gemini returned empty
         if not batch_rows:
             for p_idx in b_idxs:
-                pix = doc[p_idx].get_pixmap(dpi=180, colorspace=fitz.csGRAY)
-                batch_rows.extend(extract_page_opencv_ocr(pix.tobytes("png")))
+                pix = doc[p_idx].get_pixmap(dpi=200, colorspace=fitz.csGRAY)
+                batch_rows.extend(extract_page_calibrated_ocr(pix.tobytes("png")))
 
         all_records.extend(batch_rows)
         progress_bar.progress(b_num / max(1, total_batches))
@@ -599,17 +635,17 @@ def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
     return zip_buffer.getvalue()
 
 # ==============================================================================
-# MAIN APPLICATION UI (SIMPLE, ONE-CLICK EXTRACTION)
+# MAIN APPLICATION UI
 # ==============================================================================
 st.markdown("""
 <div class="header-banner">
     <h2>📊 Graduate MLC Electoral Roll — PDF to Clean English Excel Converter</h2>
-    <p>Attach any Constituency Electoral Roll PDF to extract Page 2 to Last Page into 9 clean English columns (up to EPIC Number), edit row-wise, and download as Excel (.xlsx) or Compressed (.zip).</p>
+    <p>Extracts Page 2 to Last Page into 9 clean English columns (Sl.No. through EPIC Number, excluding Telugu text and PS/Sl.No.), with live row-wise editing and Excel (.xlsx) / Compressed (.zip) download.</p>
 </div>
 """, unsafe_allow_html=True)
 
-with st.expander("⚙️ Optional: Paste Gemini API Key (For Instant 15-Second AI Vision Extraction)"):
-    k_in = st.text_input("Gemini API Key (starts with AIzaSy...)", type="password", value=st.session_state.get("custom_api_key", ""))
+with st.expander("⚙️ Optional: Paste Gemini / Vertex AI Key (Supports AQ.Ab... & AIzaSy... Keys)"):
+    k_in = st.text_input("API Key", type="password", value=st.session_state.get("custom_api_key", ""))
     if k_in:
         st.session_state["custom_api_key"] = k_in
 
