@@ -27,7 +27,7 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# PERSISTENT BRIGHT BACKGROUND + ANIMATED CRYSTAL-GLASS DESIGN SYSTEM
+# PERSISTENT BRIGHT BACKGROUND + PROPER Z-INDEX LAYERED GLASS UI
 # ==============================================================================
 def inject_animated_theme():
     bg_file = None
@@ -59,13 +59,19 @@ def inject_animated_theme():
 
     st.markdown(f"""
     <style>
-        /* 1. LOCKED BRIGHT FULL-SCREEN BACKGROUND (NEVER DIMS DURING PROCESSING) */
-        html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+        /* Apply background ONLY to the outer .stApp container so inner widgets stay on top */
+        .stApp {{
             {bg_css}
-            filter: brightness(1.03) saturate(1.05);
         }}
 
-        /* Prevent Streamlit from dimming/greying out the screen while processing */
+        /* Make inner view containers transparent so .stApp background shines through */
+        [data-testid="stAppViewContainer"],
+        [data-testid="stMain"],
+        section.main {{
+            background: transparent !important;
+        }}
+
+        /* Prevent Streamlit from dimming/hiding widgets during reruns */
         [data-testid="stAppViewBlockContainer"],
         .main,
         div[data-stale="true"],
@@ -75,37 +81,29 @@ def inject_animated_theme():
             transition: none !important;
         }}
 
-        /* Hide default Streamlit top status bar dimmers & make header transparent */
         header[data-testid="stHeader"] {{
             background: transparent !important;
         }}
-        [data-testid="stStatusWidget"] {{
-            background: rgba(255, 255, 255, 0.90) !important;
-            border: 1.5px solid #E61A8D !important;
-            border-radius: 20px !important;
-            padding: 4px 12px !important;
-            box-shadow: 0 4px 14px rgba(230, 26, 141, 0.25) !important;
+
+        /* Centered Workspace Leaving Left & Right Portraits Visible */
+        .main .block-container,
+        [data-testid="stMainBlockContainer"] {{
+            max-width: 900px !important;
+            padding-top: 2.2rem !important;
+            padding-bottom: 3.5rem !important;
+            position: relative !important;
+            z-index: 10 !important;
         }}
 
-        /* Centered Workspace Leaving Left & Right Portraits 100% Visible */
-        .main .block-container {{
-            max-width: 920px;
-            padding-top: 2.2rem;
-            padding-bottom: 3.5rem;
-            position: relative;
-            z-index: 2;
-        }}
-
-        /* 2. KEYFRAME ANIMATIONS */
         @keyframes fadeSlideUp {{
-            0% {{ opacity: 0; transform: translateY(18px); }}
+            0% {{ opacity: 0; transform: translateY(14px); }}
             100% {{ opacity: 1; transform: translateY(0); }}
         }}
 
         @keyframes goldBorderGlow {{
-            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.22), 0 0 0 1px rgba(255, 215, 0, 0.4); }}
-            50% {{ box-shadow: 0 12px 34px rgba(230, 26, 141, 0.42), 0 0 14px rgba(255, 193, 7, 0.75); }}
-            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.22), 0 0 0 1px rgba(255, 215, 0, 0.4); }}
+            0% {{ box-shadow: 0 8px 24px rgba(230, 26, 141, 0.22), 0 0 0 1px rgba(255, 215, 0, 0.45); }}
+            50% {{ box-shadow: 0 12px 32px rgba(230, 26, 141, 0.40), 0 0 14px rgba(255, 193, 7, 0.75); }}
+            100% {{ box-shadow: 0 8px 24px rgba(230, 26, 141, 0.22), 0 0 0 1px rgba(255, 215, 0, 0.45); }}
         }}
 
         @keyframes shimmerSweep {{
@@ -114,39 +112,22 @@ def inject_animated_theme():
         }}
 
         @keyframes radarPulse {{
-            0% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(230, 26, 141, 0.7); }}
-            70% {{ transform: scale(1.05); box-shadow: 0 0 0 14px rgba(230, 26, 141, 0); }}
+            0% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(230, 26, 141, 0.75); }}
+            70% {{ transform: scale(1.08); box-shadow: 0 0 0 12px rgba(230, 26, 141, 0); }}
             100% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(230, 26, 141, 0); }}
         }}
 
-        @keyframes floatSparkle {{
-            0%, 100% {{ transform: translateY(0px) rotate(0deg); opacity: 0.75; }}
-            50% {{ transform: translateY(-16px) rotate(180deg); opacity: 1; }}
-        }}
-
-        /* Floating Decorative Sparkles */
-        .bg-sparkle-1, .bg-sparkle-2, .bg-sparkle-3 {{
-            position: fixed;
-            pointer-events: none;
-            z-index: 1;
-            font-size: 20px;
-            animation: floatSparkle 4.5s ease-in-out infinite;
-        }}
-        .bg-sparkle-1 {{ top: 14%; left: 32%; animation-delay: 0s; }}
-        .bg-sparkle-2 {{ top: 28%; right: 34%; animation-delay: 1.5s; }}
-        .bg-sparkle-3 {{ bottom: 18%; left: 36%; animation-delay: 2.8s; }}
-
-        /* 3. BRIGHT CRYSTAL-GLASS HEADER BANNER */
+        /* Bright Crystal-Glass Header Banner */
         .header-banner {{
-            background: linear-gradient(135deg, rgba(255, 255, 255, 0.88) 0%, rgba(255, 240, 247, 0.86) 100%) !important;
+            background: linear-gradient(135deg, rgba(255, 255, 255, 0.90) 0%, rgba(255, 240, 247, 0.88) 100%) !important;
             backdrop-filter: blur(12px) !important;
             -webkit-backdrop-filter: blur(12px) !important;
             border: 2px solid #F59E0B !important;
             border-left: 8px solid #E61A8D !important;
             border-radius: 18px;
-            padding: 20px 26px;
+            padding: 18px 24px;
             margin-bottom: 18px;
-            animation: fadeSlideUp 0.6s ease-out, goldBorderGlow 3.5s infinite ease-in-out;
+            animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.5s infinite ease-in-out;
         }}
         .header-badge {{
             display: inline-block;
@@ -165,11 +146,9 @@ def inject_animated_theme():
         }}
         .header-banner h2 {{
             margin: 0;
-            background: linear-gradient(90deg, #880E4F 0%, #E61A8D 50%, #AD1457 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
+            color: #880E4F !important;
             font-weight: 900;
-            font-size: 23px;
+            font-size: 22px;
         }}
         .header-banner p {{
             margin: 6px 0 0 0;
@@ -178,25 +157,23 @@ def inject_animated_theme():
             font-weight: 600;
         }}
 
-        /* 4. BRIGHTENED GLASS UPLOADER & EXPANDER */
+        /* Brightened File Uploader & Expander */
         [data-testid="stFileUploader"], [data-testid="stExpander"] {{
-            background: rgba(255, 255, 255, 0.86) !important;
+            background: rgba(255, 255, 255, 0.90) !important;
             backdrop-filter: blur(12px) !important;
             border: 2px dashed #E61A8D !important;
             border-radius: 16px !important;
-            padding: 12px 16px !important;
-            box-shadow: 0 6px 20px rgba(230, 26, 141, 0.14) !important;
-            animation: fadeSlideUp 0.7s ease-out;
-            transition: transform 0.25s ease, border-color 0.25s ease;
+            padding: 14px 18px !important;
+            box-shadow: 0 6px 20px rgba(230, 26, 141, 0.16) !important;
+            margin-bottom: 14px !important;
         }}
         [data-testid="stFileUploader"]:hover {{
             border-color: #F59E0B !important;
-            transform: translateY(-2px);
         }}
 
-        /* 5. ANIMATED LIVE PROCESSING CARD (BACKGROUND REMAINS BRIGHT BEHIND IT) */
+        /* Animated Live Processing Card */
         .processing-glass-box {{
-            background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 245, 250, 0.90) 100%) !important;
+            background: rgba(255, 255, 255, 0.94) !important;
             backdrop-filter: blur(14px) !important;
             border: 2px solid #E61A8D !important;
             border-radius: 16px;
@@ -206,7 +183,6 @@ def inject_animated_theme():
             align-items: center;
             gap: 14px;
             box-shadow: 0 10px 30px rgba(230, 26, 141, 0.24);
-            animation: fadeSlideUp 0.4s ease-out;
         }}
         .pulse-orb {{
             width: 18px;
@@ -222,47 +198,42 @@ def inject_animated_theme():
             font-size: 14.5px;
         }}
 
-        /* 6. ANIMATED METRIC CARDS */
+        /* Animated Metric Cards */
         div[data-testid="stMetric"] {{
-            background: rgba(255, 255, 255, 0.88) !important;
+            background: rgba(255, 255, 255, 0.90) !important;
             backdrop-filter: blur(12px) !important;
             border: 1.5px solid #F59E0B !important;
             border-left: 5px solid #E61A8D !important;
             border-radius: 14px;
             padding: 14px 16px;
             box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);
-            animation: fadeSlideUp 0.6s ease-out;
-            transition: transform 0.25s ease, box-shadow 0.25s ease;
+            transition: transform 0.25s ease;
         }}
         div[data-testid="stMetric"]:hover {{
-            transform: translateY(-4px) scale(1.02);
-            box-shadow: 0 10px 26px rgba(230, 26, 141, 0.26);
+            transform: translateY(-3px);
         }}
         div[data-testid="stMetricLabel"] p {{
             color: #475569 !important;
             font-weight: 800 !important;
-            font-size: 13px !important;
         }}
         div[data-testid="stMetricValue"] {{
             color: #C2185B !important;
             font-weight: 900 !important;
         }}
 
-        /* 7. BRIGHT TABLE & INPUT CONTROLS */
+        /* Bright Table & Input Controls */
         [data-testid="stDataFrame"], [data-testid="stDataEditor"] {{
-            background: rgba(255, 255, 255, 0.92) !important;
-            backdrop-filter: blur(10px) !important;
+            background: rgba(255, 255, 255, 0.94) !important;
             border-radius: 14px !important;
             border: 2px solid #F48FB1 !important;
             padding: 6px !important;
             box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;
-            animation: fadeSlideUp 0.75s ease-out;
         }}
 
         label[data-testid="stWidgetLabel"] p {{
             color: #880E4F !important;
             font-weight: 800 !important;
-            background: rgba(255, 255, 255, 0.85);
+            background: rgba(255, 255, 255, 0.88);
             padding: 3px 10px;
             border-radius: 8px;
             border: 1px solid #F8BBD0;
@@ -270,14 +241,14 @@ def inject_animated_theme():
         }}
 
         .stTextInput input, .stSelectbox div[data-baseweb="select"] {{
-            background-color: rgba(255, 255, 255, 0.94) !important;
+            background-color: rgba(255, 255, 255, 0.96) !important;
             border: 1.5px solid #E61A8D !important;
             border-radius: 10px !important;
             color: #0F172A !important;
             font-weight: 700 !important;
         }}
 
-        /* 8. SHIMMERING ACTION & DOWNLOAD BUTTONS */
+        /* Shimmering Action & Download Buttons */
         div.stButton > button, div.stDownloadButton > button {{
             background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important;
             background-size: 200% auto !important;
@@ -292,16 +263,15 @@ def inject_animated_theme():
         }}
         div.stButton > button:hover, div.stDownloadButton > button:hover {{
             background-position: right center !important;
-            transform: translateY(-3px) scale(1.01);
+            transform: translateY(-2px);
             box-shadow: 0 10px 28px rgba(230, 26, 141, 0.55) !important;
         }}
 
-        /* 9. FOOTER CARD */
         .developer-footer {{
             text-align: center;
             margin-top: 32px;
             padding: 12px 20px;
-            background: rgba(255, 255, 255, 0.88);
+            background: rgba(255, 255, 255, 0.90);
             backdrop-filter: blur(10px);
             border: 1.5px solid #F59E0B;
             border-radius: 14px;
@@ -315,10 +285,6 @@ def inject_animated_theme():
             font-weight: 900;
         }}
     </style>
-
-    <div class="bg-sparkle-1">✨</div>
-    <div class="bg-sparkle-2">🌸</div>
-    <div class="bg-sparkle-3">✨</div>
     """, unsafe_allow_html=True)
 
 inject_animated_theme()
@@ -691,7 +657,7 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int) ->
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR (LIVE ANIMATED STATUS OVER BRIGHT BACKGROUND)
+# MASTER EXTRACTION ORCHESTRATOR
 # ==============================================================================
 def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placeholder):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -729,7 +695,6 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
         </div>
         """, unsafe_allow_html=True)
 
-    # Step A: Attempt Fast Parallel Multi-Key Gemini Vision
     if api_keys:
         batch_size = 6
         batches = []
@@ -765,7 +730,6 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
                             f"[{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)..."
                         )
 
-    # Step B: Deterministic 4-Row Full Sweep (Processes EVERY page from Page 2 to Last Page)
     for step_i, p_idx in enumerate(target_indices):
         p_num_1 = p_idx + 1
         needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
@@ -855,7 +819,7 @@ def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
     return zip_buffer.getvalue()
 
 # ==============================================================================
-# MAIN APPLICATION UI
+# MAIN APPLICATION UI (VISIBLE ON TOP OF BACKGROUND)
 # ==============================================================================
 st.markdown("""
 <div class="header-banner">
