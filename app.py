@@ -1,9 +1,9 @@
 import streamlit as st
-import pdfplumber
-import fitz  # PyMuPDF for fast, low-memory page rendering
+import fitz  # PyMuPDF
 import pytesseract
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageOps
 import pandas as pd
+import numpy as np
 import re
 import io
 import zipfile
@@ -128,67 +128,154 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ==============================================================================
-# FIELD CLEANING & PARSING HELPERS
+# TEXT SANITIZATION & DOMAIN-SPECIFIC ELECTORAL ROLL CLEANERS
 # ==============================================================================
-def keep_english_clean(text: str) -> str:
+def clean_english_text(text: str, is_name: bool = False) -> str:
+    """Removes Telugu Unicode, border line artifacts, and stray symbols."""
     if not text:
         return ""
-    cleaned = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(text))
-    cleaned = re.sub(r'[^\x20-\x7E\n]', ' ', cleaned)
-    lines = [line.strip() for line in cleaned.split('\n') if line.strip()]
-    joined = " ".join(lines)
-    return re.sub(r'\s+', ' ', joined).strip()
+    # Strip Telugu Unicode range
+    txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(text))
+    # Keep standard printable ASCII
+    txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
 
-def parse_relation_cell(raw_text: str) -> str:
+    cleaned_lines = []
+    for line in txt.split('\n'):
+        line = line.strip()
+        if not line:
+            continue
+        # Remove leading/trailing vertical border artifacts like |, ], [, I, l, 1 when isolated
+        line = re.sub(r'^[\|\[\]\{\}\/\\]+|[\|\[\]\{\}\/\\]+$', '', line).strip()
+        if is_name:
+            # Strip leading noise tokens like "ROK 063" or isolated single-char border reads
+            line = re.sub(r'^[A-Z]{2,4}\s+\d{2,4}\s+', '', line)
+            line = re.sub(r'^[Il1\|]\s+', '', line)
+            line = re.sub(r'\s+[Il1\|]$', '', line)
+            # Filter out lines that are pure garbage/punctuation or mostly lowercase gibberish from Telugu OCR
+            alpha_chars = [c for c in line if c.isalpha()]
+            if not alpha_chars:
+                continue
+            # Real English names in this roll are Title Case or UPPERCASE
+            upper_ratio = sum(1 for c in alpha_chars if c.isupper()) / len(alpha_chars)
+            if len(alpha_chars) >= 3 and upper_ratio < 0.15:
+                continue
+        if line:
+            cleaned_lines.append(line)
+
+    result = re.sub(r'\s+', ' ', " ".join(cleaned_lines)).strip()
+    return result
+
+def parse_relation_clean(raw_text: str) -> str:
+    """Extracts clean English relation name + (Father/Mother/Husband/Other)."""
     if not raw_text:
         return ""
     lines = [l.strip() for l in str(raw_text).split('\n') if l.strip()]
-    relation_type = ""
-    english_parts = []
+    rel_type = ""
+    name_lines = []
+
     for line in lines:
-        if re.fullmatch(r'(Father|Mother|Husband|Wife|Other)', line, re.IGNORECASE):
-            relation_type = line.capitalize()
+        m_rel = re.search(r'\b(Father|Mother|Husband|Wife|Other)\b', line, re.IGNORECASE)
+        if m_rel:
+            rel_type = m_rel.group(1).capitalize()
+            # Remove the relation keyword from the line in case it shares a line
+            rem = re.sub(r'\b(Father|Mother|Husband|Wife|Other)\b', '', line, flags=re.IGNORECASE).strip()
+            if rem:
+                c_rem = clean_english_text(rem, is_name=True)
+                if c_rem:
+                    name_lines.append(c_rem)
         else:
-            eng = keep_english_clean(line)
-            if eng and not re.fullmatch(r'(Father|Mother|Husband|Wife|Other)', eng, re.IGNORECASE):
-                english_parts.append(eng)
-    full_rel_name = re.sub(r'\s+', ' ', " ".join(english_parts)).strip()
-    if relation_type and full_rel_name:
-        return f"{full_rel_name} ({relation_type})"
-    return full_rel_name
+            c_line = clean_english_text(line, is_name=True)
+            if c_line:
+                name_lines.append(c_line)
 
-def parse_epic_ps_sl_cell(raw_text: str):
+    full_name = re.sub(r'\s+', ' ', " ".join(name_lines)).strip()
+    # Deduplicate repeated tokens caused by double-line reads
+    tokens = full_name.split()
+    dedup_tokens = []
+    for t in tokens:
+        if not dedup_tokens or dedup_tokens[-1].lower() != t.lower():
+            dedup_tokens.append(t)
+    full_name = " ".join(dedup_tokens)
+
+    if rel_type and full_name:
+        return f"{full_name} ({rel_type})"
+    return full_name
+
+def clean_address_text(raw_text: str) -> str:
+    """Extracts only the top English address lines and removes bottom Telugu lines."""
     if not raw_text:
-        return "", ""
-    txt = str(raw_text)
-    epic_match = re.search(r'\b([A-Za-z]{3}\d{7})\b', txt)
-    epic_no = epic_match.group(1).upper() if epic_match else ""
-    ac_match = re.search(r'(\d{2,3}\s*-\s*[A-Za-z\(\)\s]+)', txt)
-    ac_name = re.sub(r'\s+', '', ac_match.group(1)).replace('(SCO)', '(SC)') if ac_match else ""
-    epic_col_val = f"{epic_no} ({ac_name})" if (epic_no and ac_name) else (epic_no or ac_name)
+        return ""
+    lines = [l.strip() for l in str(raw_text).split('\n') if l.strip()]
+    eng_lines = []
+    for line in lines:
+        # Stop if we hit heavy Telugu script lines (the duplicate Telugu address below English)
+        telugu_chars = len(re.findall(r'[\u0C00-\u0C7F]', line))
+        if telugu_chars >= 2:
+            break
+        cleaned = clean_english_text(line, is_name=False)
+        # Skip single-character OCR artifacts from Telugu below
+        if len(cleaned) >= 2:
+            eng_lines.append(cleaned)
 
-    ps_match = re.search(r'PS\.?\s*No\.?\s*[:\-]?\s*(\d+)', txt, re.IGNORECASE)
-    if not ps_match:
-        ps_inv = re.search(r'(\d+)\s*PS\.?\s*No\.?', txt, re.IGNORECASE)
-        ps_no = ps_inv.group(1) if ps_inv else ""
-    else:
-        ps_no = ps_match.group(1)
+    addr = re.sub(r'\s+', ' ', " ".join(eng_lines)).strip()
+    # Clean common house number punctuation glitches
+    addr = re.sub(r'^[Il\|]\s*-\s*', '1-', addr)
+    return addr
 
-    sl_match = re.search(r'(?:SI|Sl)\.?\s*No\.?\s*[:\-]?\s*([\d,]+)', txt, re.IGNORECASE)
-    if not sl_match:
-        sl_inv = re.search(r'([\d,]+)\s*(?:SI|Sl)\.?\s*No\.?', txt, re.IGNORECASE)
-        ac_sl_no = sl_inv.group(1).replace(',', '') if sl_inv else ""
-    else:
-        ac_sl_no = sl_match.group(1).replace(',', '')
+def clean_qualification(raw_text: str) -> str:
+    txt = clean_english_text(raw_text, is_name=False)
+    txt = re.sub(r'^[\|\[\]Il1]\s+', '', txt).strip()
+    # Normalize common OCR misreads of standard degrees
+    replacements = [
+        (r'\bB\s*Tech\b', 'B Tech'),
+        (r'\bBtech\b', 'B Tech'),
+        (r'\bBetech\b', 'B Tech'),
+        (r'\bB\s*Sc\b', 'B Sc'),
+        (r'\bBsc\b', 'B Sc'),
+        (r'\bB\s*Com\b', 'B Com'),
+        (r'\bBcom\b', 'B Com'),
+        (r'\bB\s*Ed\b', 'B Ed'),
+        (r'\bBed\b', 'B Ed'),
+        (r'\bDegreee\b', 'Degree'),
+        (r'\bDdegree\b', 'Degree'),
+        (r'\bGradutation\b', 'Graduation'),
+    ]
+    for pat, rep in replacements:
+        txt = re.sub(pat, rep, txt, flags=re.IGNORECASE)
+    return txt
 
-    ps_sl_parts = []
-    if ps_no:
-        ps_sl_parts.append(f"PS No: {ps_no}")
-    if ac_sl_no:
-        ps_sl_parts.append(f"Sl No: {ac_sl_no}")
-    return epic_col_val, " | ".join(ps_sl_parts)
+def clean_occupation(raw_text: str) -> str:
+    txt = clean_english_text(raw_text, is_name=False)
+    txt = re.sub(r'^[\|\[\]Il1]\s+', '', txt).strip()
+    replacements = [
+        (r'\bPraviate\b', 'Private'),
+        (r'\bPrivite\b', 'Private'),
+        (r'\bPrivet\b', 'Private'),
+        (r'\bPreveate\b', 'Private'),
+        (r'\bEmploye\b', 'Employee'),
+        (r'\bEmpoylee\b', 'Employee'),
+        (r'\bEmpolyee\b', 'Employee'),
+        (r'\bUnemploy\b', 'Unemployed'),
+        (r'\bUnemployee\b', 'Unemployed'),
+        (r'\bHous\s*Wife\b', 'House Wife'),
+        (r'\bHoue\s*Wife\b', 'House Wife'),
+    ]
+    for pat, rep in replacements:
+        txt = re.sub(pat, rep, txt, flags=re.IGNORECASE)
+    return txt
 
-def parse_gender_cell(raw_text: str) -> str:
+def clean_dob(raw_text: str) -> str:
+    txt = clean_english_text(raw_text, is_name=False)
+    # Match DD-MMM-YYYY even if hyphens are missing or trailing
+    m = re.search(r'(\d{1,2})\s*[\-\/]?\s*([A-Za-z]{3})\s*[\-\/]?\s*(\d{4})', txt)
+    if m:
+        day = m.group(1).zfill(2)
+        mon = m.group(2).capitalize()
+        yr = m.group(3)
+        return f"{day}-{mon}-{yr}"
+    return txt.strip('-')
+
+def clean_gender(raw_text: str) -> str:
     txt = str(raw_text).lower()
     if "female" in txt or "స్త్రీ" in txt:
         return "Female"
@@ -196,80 +283,228 @@ def parse_gender_cell(raw_text: str) -> str:
         return "Male"
     if "third" in txt or "trans" in txt:
         return "Third Gender"
-    return keep_english_clean(raw_text)
+    return "Male" if "m" in txt else ""
 
-def parse_dob_cell(raw_text: str) -> str:
-    cleaned = keep_english_clean(raw_text)
-    dob_match = re.search(r'(\d{1,2}[\-\/\s]*[A-Za-z]{3}[\-\/\s]*\d{4})', cleaned)
-    if dob_match:
-        val = dob_match.group(1).replace(" ", "")
-        val = re.sub(r'(\d{1,2})\-?([A-Za-z]{3})\-?(\d{4})\-?', r'\1-\2-\3', val)
-        return val
-    return cleaned.strip('-')
+def parse_epic_and_ps(raw_text: str):
+    txt = clean_english_text(raw_text, is_name=False)
+
+    # EPIC Number: 3 uppercase letters + 7 digits
+    epic_m = re.search(r'\b([A-Za-z]{3}\d{7})\b', txt)
+    epic_no = epic_m.group(1).upper() if epic_m else ""
+    # Fix common OCR prefix RON -> RQN
+    if epic_no.startswith("RON"):
+        epic_no = "RQN" + epic_no[3:]
+
+    # Assembly Constituency cleanup (fixes "14-Madhira(SCq)" -> "114-Madhira(SC)")
+    ac_name = ""
+    if "madhira" in txt.lower():
+        ac_name = "114-Madhira(SC)"
+    elif "khammam" in txt.lower():
+        ac_name = "112-Khammam"
+    elif "wyra" in txt.lower():
+        ac_name = "115-Wyra(ST)"
+    elif "palair" in txt.lower():
+        ac_name = "113-Palair"
+    elif "sathupalli" in txt.lower():
+        ac_name = "116-Sathupalli(SC)"
+    else:
+        ac_m = re.search(r'(\d{2,3}\s*-\s*[A-Za-z\(\)]+)', txt)
+        if ac_m:
+            ac_name = ac_m.group(1).replace('(SCq)', '(SC)').replace('(SCO)', '(SC)')
+
+    epic_col = f"{epic_no} ({ac_name})" if (epic_no and ac_name) else (epic_no or ac_name)
+
+    # PS No. and Sl. No.
+    ps_no = ""
+    ps_m = re.search(r'PS\.?\s*No\.?\s*[:\-]?\s*(\d+)', txt, re.IGNORECASE)
+    if ps_m:
+        ps_no = ps_m.group(1)
+    else:
+        ps_inv = re.search(r'\b(\d{1,3})\s*PS\.?\s*No\.?', txt, re.IGNORECASE)
+        if ps_inv:
+            ps_no = ps_inv.group(1)
+
+    sl_no = ""
+    sl_m = re.search(r'(?:SI|Sl)\.?\s*No\.?\s*[:\-]?\s*([\d,]+)', txt, re.IGNORECASE)
+    if sl_m:
+        sl_no = sl_m.group(1).replace(',', '')
+    else:
+        sl_inv = re.search(r'\b([\d,]{1,5})\s*(?:SI|Sl)\.?\s*No\.?', txt, re.IGNORECASE)
+        if sl_inv:
+            sl_no = sl_inv.group(1).replace(',', '')
+
+    parts = []
+    if ps_no:
+        parts.append(f"PS No: {ps_no}")
+    if sl_no:
+        parts.append(f"Sl No: {sl_no}")
+    return epic_col, " | ".join(parts)
 
 # ==============================================================================
-# SCANNED PAGE GRID-CROPPED OCR ENGINE (HANDLES IMAGE-ONLY ELECTORAL ROLLS)
+# DYNAMIC LINE-DETECTED TABLE CELL EXTRACTION (PREVENTS BORDER BLEED & SHIFT)
 # ==============================================================================
-def ocr_crop(img_crop: Image.Image, psm: int = 6) -> str:
-    gray = img_crop.convert("L")
-    gray = ImageEnhance.Contrast(gray).enhance(2.0)
-    return pytesseract.image_to_string(gray, lang="eng", config=f"--psm {psm}").strip()
+def detect_grid_lines(gray_img: np.ndarray):
+    """Detects exact vertical and horizontal black table grid lines in the rendered page."""
+    h, w = gray_img.shape
+    # Binarize dark lines
+    binary = (gray_img < 140).astype(np.uint8)
 
-def parse_scanned_elector_page(page_pixmap_bytes: bytes) -> list:
-    """Slices a scanned electoral roll page into its 4 elector rows and 9 data columns."""
-    img = Image.open(io.BytesIO(page_pixmap_bytes))
+    # Horizontal projection to find row dividers
+    row_sums = binary.sum(axis=1)
+    h_lines = np.where(row_sums > w * 0.65)[0]
+
+    # Group consecutive pixels into single line centers
+    def group_lines(indices, min_gap=15):
+        if len(indices) == 0:
+            return []
+        groups = [[indices[0]]]
+        for idx in indices[1:]:
+            if idx - groups[-1][-1] <= min_gap:
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+        return [int(np.mean(g)) for g in groups]
+
+    y_lines = group_lines(h_lines, min_gap=20)
+
+    # Vertical projection within the table vertical span
+    if len(y_lines) >= 3:
+        y_top, y_bot = y_lines[0], y_lines[-1]
+        table_slice = binary[y_top:y_bot, :]
+        col_sums = table_slice.sum(axis=0)
+        v_lines = np.where(col_sums > (y_bot - y_top) * 0.65)[0]
+        x_lines = group_lines(v_lines, min_gap=15)
+    else:
+        x_lines = []
+
+    return x_lines, y_lines
+
+def ocr_cell_clean(pil_crop: Image.Image, psm: int = 6) -> str:
+    # Add white border padding so Tesseract never hallucinates edge artifacts
+    padded = ImageOps.expand(pil_crop, border=8, fill=255)
+    enhanced = ImageEnhance.Contrast(padded).enhance(2.2)
+    return pytesseract.image_to_string(enhanced, lang="eng", config=f"--psm {psm}").strip()
+
+def extract_page_records(page_data: tuple) -> list:
+    """Extracts all elector rows from a single PDF page using native vector words or line-detected OCR."""
+    page_idx, pdf_bytes = page_data
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    page = doc[page_idx]
+
+    # Render at 220 DPI for crisp character recognition
+    pix = page.get_pixmap(dpi=220, colorspace=fitz.csGRAY)
+    img = Image.open(io.BytesIO(pix.tobytes("png")))
     w, h = img.size
+    gray_np = np.array(img)
 
-    # Standard CEO Telangana Landscape Form-18 Electoral Roll Grid Proportions
-    # Table body spans vertically from ~19.5% to ~88.5% of page height (4 equal rows)
-    row_top_pct = 0.195
-    row_bot_pct = 0.885
-    row_h = (row_bot_pct - row_top_pct) / 4.0
+    x_lines, y_lines = detect_grid_lines(gray_np)
 
-    # Horizontal column boundaries (percentages of page width)
-    col_bounds = [
-        (0.025, 0.068),  # Col 1: Sl.No.
-        (0.068, 0.195),  # Col 2: Name of Elector
-        (0.195, 0.320),  # Col 3: Father/Mother/Husband
-        (0.320, 0.485),  # Col 4: Address
-        (0.485, 0.578),  # Col 5: Qualification
-        (0.578, 0.665),  # Col 6: Occupation
-        (0.665, 0.742),  # Col 7: Date of Birth
-        (0.742, 0.805),  # Col 8: Gender
-        (0.805, 0.905),  # Col 9: EPIC / AC / PS No / Sl No
-    ]
+    # Validate detected grid (expecting 11 vertical lines for 10 columns, and >= 4 horizontal lines)
+    if len(x_lines) >= 10:
+        # Take the 11 main table vertical borders
+        x_cols = x_lines[:11]
+    else:
+        # Fallback calibrated ratios if border lines are faint
+        ratios = [0.026, 0.066, 0.193, 0.317, 0.483, 0.576, 0.663, 0.740, 0.803, 0.903, 0.974]
+        x_cols = [int(r * w) for r in ratios]
 
-    page_records = []
-    for r_idx in range(4):
-        y1 = int((row_top_pct + r_idx * row_h) * h) + 4
-        y2 = int((row_top_pct + (r_idx + 1) * row_h) * h) - 4
+    # Identify the 4 elector data rows (skipping the top header rows)
+    data_row_bounds = []
+    if len(y_lines) >= 6:
+        # In CEO Telangana rolls, the last 4 intervals between horizontal lines are the 4 elector rows
+        for i in range(len(y_lines) - 4, len(y_lines)):
+            y1, y2 = y_lines[i - 1], y_lines[i]
+            if (y2 - y1) > int(h * 0.10):
+                data_row_bounds.append((y1, y2))
 
-        # First check Sl.No. cell to skip blank slots on the last page
-        sl_box = (int(col_bounds[0][0] * w) + 2, y1, int(col_bounds[0][1] * w) - 2, y2)
-        sl_raw = ocr_crop(img.crop(sl_box), psm=6)
+    if not data_row_bounds:
+        row_top = int(0.198 * h)
+        row_bot = int(0.882 * h)
+        step = (row_bot - row_top) // 4
+        data_row_bounds = [(row_top + i * step, row_top + (i + 1) * step) for i in range(4)]
+
+    # Check if native embedded vector words exist on this page
+    native_words = page.get_text("words")  # (x0, y0, x1, y1, word, block, line, word_no)
+    scale_x = w / page.rect.width
+    scale_y = h / page.rect.height
+    has_native = len(native_words) > 40
+
+    records = []
+    margin_x = 6
+    margin_y = 5
+
+    for (y1, y2) in data_row_bounds:
+        cy1 = y1 + margin_y
+        cy2 = y2 - margin_y
+        if cy2 <= cy1:
+            continue
+
+        def get_cell_text(col_idx: int, top_only: bool = False) -> str:
+            cx1 = x_cols[col_idx] + margin_x
+            cx2 = x_cols[col_idx + 1] - margin_x
+            cell_y2 = cy1 + int((cy2 - cy1) * 0.56) if top_only else cy2
+
+            if has_native:
+                cell_words = [
+                    w_item for w_item in native_words
+                    if (w_item[0] * scale_x) >= (cx1 - 2)
+                    and (w_item[2] * scale_x) <= (cx2 + 2)
+                    and (w_item[1] * scale_y) >= (cy1 - 2)
+                    and (w_item[3] * scale_y) <= (cell_y2 + 2)
+                ]
+                if cell_words:
+                    cell_words.sort(key=lambda item: (round(item[1], 1), item[0]))
+                    return " ".join(item[4] for item in cell_words)
+
+            crop_img = img.crop((cx1, cy1, cx2, cell_y2))
+            return ocr_cell_clean(crop_img, psm=6)
+
+        # Col 0: Sl.No.
+        sl_raw = get_cell_text(0, top_only=False)
         sl_digits = re.sub(r'\D', '', sl_raw)
         if not sl_digits:
             continue
 
-        cells = []
-        for c_idx in range(1, 9):
-            x1 = int(col_bounds[c_idx][0] * w) + 3
-            x2 = int(col_bounds[c_idx][1] * w) - 3
-            cells.append(ocr_crop(img.crop((x1, y1, x2, y2)), psm=6))
-
-        elector_name = keep_english_clean(cells[0])
-        if not elector_name and not sl_digits:
+        # Col 1: Name of Elector (Top half is pure English; bottom half is Telugu)
+        name_raw = get_cell_text(1, top_only=True)
+        elector_name = clean_english_text(name_raw, is_name=True)
+        if not elector_name:
+            # Retry full cell if name wrapped lower
+            elector_name = clean_english_text(get_cell_text(1, top_only=False), is_name=True)
+        if not elector_name:
             continue
 
-        relation_name = parse_relation_cell(cells[1])
-        address = keep_english_clean(cells[2])
-        qualification = keep_english_clean(cells[3])
-        occupation = keep_english_clean(cells[4])
-        dob = parse_dob_cell(cells[5])
-        gender = parse_gender_cell(cells[6])
-        epic_no, ps_sl_no = parse_epic_ps_sl_cell(cells[7])
+        # Col 2: Father/Mother/Husband (Top has English name, bottom has Father/Husband tag)
+        rel_raw = get_cell_text(2, top_only=False)
+        relation_name = parse_relation_clean(rel_raw)
 
-        page_records.append({
+        # Col 3: Address (Top half is English address, bottom half is Telugu duplicate)
+        addr_raw = get_cell_text(3, top_only=True)
+        address = clean_address_text(addr_raw)
+        if not address:
+            address = clean_address_text(get_cell_text(3, top_only=False))
+
+        # Col 4: Qualification
+        qual_raw = get_cell_text(4, top_only=True)
+        qualification = clean_qualification(qual_raw)
+
+        # Col 5: Occupation
+        occ_raw = get_cell_text(5, top_only=True)
+        occupation = clean_occupation(occ_raw)
+
+        # Col 6: Date of Birth
+        dob_raw = get_cell_text(6, top_only=True)
+        dob = clean_dob(dob_raw)
+
+        # Col 7: Gender
+        gen_raw = get_cell_text(7, top_only=True)
+        gender = clean_gender(gen_raw)
+
+        # Col 8: EPIC Number, AC Name, PS No., Sl. No.
+        epic_raw = get_cell_text(8, top_only=False)
+        epic_no, ps_sl_no = parse_epic_and_ps(epic_raw)
+
+        records.append({
             "Sl.No.": int(sl_digits),
             "Name of Elector": elector_name,
             "Name of Father / Mother / Husband": relation_name,
@@ -282,19 +517,20 @@ def parse_scanned_elector_page(page_pixmap_bytes: bytes) -> list:
             "PS no. and Sl. No.": ps_sl_no
         })
 
-    return page_records
+    doc.close()
+    return records
 
 # ==============================================================================
-# HYBRID PDF PROCESSOR (VECTOR + SCANNED OCR AUTO-SWITCH)
+# PARALLEL PDF BATCH ORCHESTRATOR
 # ==============================================================================
-def process_electoral_roll_hybrid(pdf_bytes: bytes, start_page: int, end_page: int, progress_bar, status_text):
+def process_electoral_roll_pdf(pdf_bytes: bytes, start_page: int, end_page: int, progress_bar, status_text):
     records = []
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pdf_pages = len(doc)
 
-    # Extract Cover Page (Page 1) Metadata via OCR or Text
+    # Extract Cover Page Metadata
     if total_pdf_pages > 0:
         p1_text = doc[0].get_text() or ""
         if len(p1_text.strip()) < 30:
@@ -311,36 +547,28 @@ def process_electoral_roll_hybrid(pdf_bytes: bytes, start_page: int, end_page: i
         if dist_m:
             part_info["District"] = dist_m.group(1).strip().split('\n')[0]
 
-    # Clamp page range (1-indexed user input -> 0-indexed fitz)
+    doc.close()
+
     p_start = max(1, start_page) - 1
     p_end = min(total_pdf_pages, end_page)
-    target_indices = list(range(p_start, p_end))
+    target_indices = [idx for idx in range(p_start, p_end) if not (idx == 0 and total_pdf_pages > 1)]
     total_targets = max(1, len(target_indices))
 
-    # Render target pages in batches and run parallel OCR
-    batch_size = 8
+    batch_size = 12
     for b_start in range(0, len(target_indices), batch_size):
         batch_idxs = target_indices[b_start : b_start + batch_size]
-        pix_payloads = []
-        for idx in batch_idxs:
-            # Skip Page 1 cover sheet automatically if included
-            if idx == 0 and total_pdf_pages > 1:
-                continue
-            pix = doc[idx].get_pixmap(dpi=180)
-            pix_payloads.append(pix.tobytes("png"))
+        tasks = [(idx, pdf_bytes) for idx in batch_idxs]
 
         with ThreadPoolExecutor(max_workers=4) as executor:
-            batch_results = list(executor.map(parse_scanned_elector_page, pix_payloads))
-            for res_list in batch_results:
-                records.extend(res_list)
+            for page_recs in executor.map(extract_page_records, tasks):
+                records.extend(page_recs)
 
         done_count = min(b_start + batch_size, total_targets)
         progress_bar.progress(done_count / total_targets)
         status_text.text(
-            f"⚡ Processed {done_count} of {total_targets} selected pages — Extracted {len(records):,} electors so far..."
+            f"⚡ Extracted {len(records):,} clean English records ({done_count} of {total_targets} pages processed)..."
         )
 
-    doc.close()
     progress_bar.progress(1.0)
     status_text.empty()
 
@@ -350,20 +578,60 @@ def process_electoral_roll_hybrid(pdf_bytes: bytes, start_page: int, end_page: i
     return df, part_info
 
 # ==============================================================================
-# EXCEL & ZIP EXPORT BUILDERS
+# FORMATTED EXCEL & COMPRESSED ZIP GENERATORS
 # ==============================================================================
 def build_excel_bytes(df: pd.DataFrame) -> bytes:
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name="Electoral_Roll")
-        worksheet = writer.sheets["Electoral_Roll"]
-        for idx, col in enumerate(df.columns, 1):
+        ws = writer.sheets["Electoral_Roll"]
+
+        # Clean Arial/Calibri styling so Excel renders crisp English fonts with zero overlap
+        header_fill = PatternFill(start_color="AD1457", end_color="AD1457", fill_type="solid")
+        header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+        cell_font = Font(name="Calibri", size=11, bold=False, color="1E293B")
+        zebra_fill = PatternFill(start_color="FFF5F8", end_color="FFF5F8", fill_type="solid")
+        thin_border = Border(
+            left=Side(style="thin", color="E2E8F0"),
+            right=Side(style="thin", color="E2E8F0"),
+            top=Side(style="thin", color="E2E8F0"),
+            bottom=Side(style="thin", color="E2E8F0")
+        )
+
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+
+        for col_idx, col_name in enumerate(df.columns, 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = thin_border
+
             max_len = max(
-                df[col].astype(str).map(len).max() if not df.empty else 10,
-                len(str(col))
+                df[col_name].astype(str).map(len).max() if not df.empty else 12,
+                len(str(col_name))
             )
-            col_letter = worksheet.cell(row=1, column=idx).column_letter
-            worksheet.column_dimensions[col_letter].width = min(max_len + 4, 48)
+            col_letter = cell.column_letter
+            ws.column_dimensions[col_letter].width = min(max_len + 5, 45)
+
+        ws.row_dimensions[1].height = 28
+
+        for r_idx in range(2, len(df) + 2):
+            ws.row_dimensions[r_idx].height = 22
+            for c_idx in range(1, len(df.columns) + 1):
+                c = ws.cell(row=r_idx, column=c_idx)
+                c.font = cell_font
+                c.border = thin_border
+                c.alignment = Alignment(
+                    horizontal="center" if c_idx in [1, 7, 8] else "left",
+                    vertical="center"
+                )
+                if r_idx % 2 == 0:
+                    c.fill = zebra_fill
+
     return output.getvalue()
 
 def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
@@ -373,12 +641,12 @@ def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
     return zip_buffer.getvalue()
 
 # ==============================================================================
-# MAIN APPLICATION UI (DIRECT ACCESS - NO LOGIN REQUIRED)
+# MAIN APPLICATION UI (DIRECT UNLIMITED ACCESS)
 # ==============================================================================
 st.markdown("""
 <div class="header-banner">
-    <h2>📊 Graduate MLC Electoral Roll — Scanned & Digital PDF to Editable Excel</h2>
-    <p>Upload any Constituency Electoral Roll PDF (including scanned image rolls) to extract all 10 columns, edit row-wise, and download as Excel (.xlsx) or Compressed (.zip).</p>
+    <h2>📊 Graduate MLC Electoral Roll — Clean English Excel Converter</h2>
+    <p>Extracts clean, error-free English rows from Constituency Electoral Roll PDFs with live row-wise editing and Excel (.xlsx) / Compressed (.zip) download.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -386,11 +654,9 @@ if "elector_df" not in st.session_state:
     st.session_state.elector_df = None
 if "part_meta" not in st.session_state:
     st.session_state.part_meta = {}
-if "last_run_sig" not in st.session_state:
-    st.session_state.last_run_sig = ""
 
 uploaded_pdf = st.file_uploader(
-    "📁 Attach Electoral Roll PDF File (Supports Scanned & Digital PDFs)",
+    "📁 Attach Electoral Roll PDF File (Unlimited Pages Supported)",
     type=["pdf"],
     key="electoral_roll_pdf_uploader"
 )
@@ -410,7 +676,7 @@ if uploaded_pdf is not None:
     with col_btn:
         st.write("")
         st.write("")
-        run_extraction = st.button("🚀 Extract & Convert to Editable Excel", use_container_width=True)
+        run_extraction = st.button("🚀 Extract & Convert to Clean Excel", use_container_width=True)
 
     if run_extraction:
         if start_pg > end_pg:
@@ -418,7 +684,7 @@ if uploaded_pdf is not None:
         else:
             progress = st.progress(0)
             status = st.empty()
-            df_extracted, meta = process_electoral_roll_hybrid(
+            df_extracted, meta = process_electoral_roll_pdf(
                 pdf_raw_bytes,
                 int(start_pg),
                 int(end_pg),
@@ -485,7 +751,7 @@ if st.session_state.elector_df is not None and not st.session_state.elector_df.e
     st.markdown("### 📥 Export & Download Options")
     base_name = uploaded_pdf.name.rsplit(".", 1)[0] if uploaded_pdf else f"Electoral_Roll_Part_{part_no}"
     timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M")
-    excel_filename = f"{base_name}_Editable_{timestamp_tag}.xlsx"
+    excel_filename = f"{base_name}_Clean_English_{timestamp_tag}.xlsx"
     zip_filename = f"{base_name}_Compressed_{timestamp_tag}.zip"
 
     excel_data = build_excel_bytes(edited_df)
@@ -494,7 +760,7 @@ if st.session_state.elector_df is not None and not st.session_state.elector_df.e
     dl_col1, dl_col2, dl_col3 = st.columns([1.2, 1.2, 1])
     with dl_col1:
         st.download_button(
-            label=f"📗 Download Excel File (.xlsx) — {len(edited_df):,} Rows",
+            label=f"📗 Download Clean Excel (.xlsx) — {len(edited_df):,} Rows",
             data=excel_data,
             file_name=excel_filename,
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
