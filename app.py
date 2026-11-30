@@ -17,121 +17,311 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 # ==============================================================================
-# PAGE CONFIGURATION & DUAL-MODE ADAPTIVE STYLING
+# PAGE CONFIGURATION
 # ==============================================================================
 st.set_page_config(
-    page_title="Electoral Roll PDF to Excel Console | MLC War Room",
-    page_icon="📊",
+    page_title="Graduate MLC Electoral Roll Console | Khammam",
+    page_icon="🚗",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-st.markdown("""
-<style>
-    :root {
-        --bg-gradient: linear-gradient(180deg, #FFF0F6 0%, #FFFFFF 50%, #FFEBF2 100%);
-        --card-bg: #FFFFFF;
-        --border-color: #F48FB1;
-        --accent-color: #E61A8D;
-        --text-primary: #1E293B;
-        --text-secondary: #475569;
-    }
+# ==============================================================================
+# PERSISTENT BRIGHT BACKGROUND + ANIMATED CRYSTAL-GLASS DESIGN SYSTEM
+# ==============================================================================
+def inject_animated_theme():
+    bg_file = None
+    for candidate in [
+        "MLC Graduates console background.png",
+        "MLC Graduates console background.jpg",
+        "1984448.png",
+        "background.png"
+    ]:
+        if os.path.exists(candidate):
+            bg_file = candidate
+            break
 
-    @media (prefers-color-scheme: dark) {
-        :root {
-            --bg-gradient: linear-gradient(180deg, #12111A 0%, #1A1824 50%, #15131F 100%);
-            --card-bg: #222030;
-            --border-color: #D81B60;
-            --accent-color: #FF4081;
-            --text-primary: #F8FAFC;
-            --text-secondary: #CBD5E1;
-        }
-    }
+    if bg_file:
+        with open(bg_file, "rb") as f:
+            b64_bg = base64.b64encode(f.read()).decode("utf-8")
+        ext = "jpeg" if bg_file.lower().endswith((".jpg", ".jpeg")) else "png"
+        bg_css = f"""
+            background-image: url("data:image/{ext};base64,{b64_bg}") !important;
+            background-size: cover !important;
+            background-position: center center !important;
+            background-repeat: no-repeat !important;
+            background-attachment: fixed !important;
+        """
+    else:
+        bg_css = """
+            background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
+        """
 
-    [data-theme="dark"] {
-        --bg-gradient: linear-gradient(180deg, #12111A 0%, #1A1824 50%, #15131F 100%);
-        --card-bg: #222030;
-        --border-color: #D81B60;
-        --accent-color: #FF4081;
-        --text-primary: #F8FAFC;
-        --text-secondary: #CBD5E1;
-    }
+    st.markdown(f"""
+    <style>
+        /* 1. LOCKED BRIGHT FULL-SCREEN BACKGROUND (NEVER DIMS DURING PROCESSING) */
+        html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+            {bg_css}
+            filter: brightness(1.03) saturate(1.05);
+        }}
 
-    .stApp {
-        background: var(--bg-gradient) !important;
-        color: var(--text-primary) !important;
-    }
+        /* Prevent Streamlit from dimming/greying out the screen while processing */
+        [data-testid="stAppViewBlockContainer"],
+        .main,
+        div[data-stale="true"],
+        [data-stale="true"] {{
+            opacity: 1 !important;
+            filter: none !important;
+            transition: none !important;
+        }}
 
-    .main .block-container {
-        max-width: 1380px;
-        padding-top: 1.2rem;
-        padding-bottom: 3rem;
-    }
+        /* Hide default Streamlit top status bar dimmers & make header transparent */
+        header[data-testid="stHeader"] {{
+            background: transparent !important;
+        }}
+        [data-testid="stStatusWidget"] {{
+            background: rgba(255, 255, 255, 0.90) !important;
+            border: 1.5px solid #E61A8D !important;
+            border-radius: 20px !important;
+            padding: 4px 12px !important;
+            box-shadow: 0 4px 14px rgba(230, 26, 141, 0.25) !important;
+        }}
 
-    .header-banner {
-        background: var(--card-bg);
-        border: 2px solid var(--border-color);
-        border-left: 8px solid var(--accent-color);
-        border-radius: 14px;
-        padding: 18px 24px;
-        margin-bottom: 20px;
-        box-shadow: 0 6px 20px rgba(230, 26, 141, 0.10);
-    }
-    .header-banner h2 {
-        margin: 0;
-        color: var(--accent-color);
-        font-weight: 800;
-        font-size: 22px;
-    }
-    .header-banner p {
-        margin: 4px 0 0 0;
-        color: var(--text-secondary);
-        font-size: 14px;
-    }
+        /* Centered Workspace Leaving Left & Right Portraits 100% Visible */
+        .main .block-container {{
+            max-width: 920px;
+            padding-top: 2.2rem;
+            padding-bottom: 3.5rem;
+            position: relative;
+            z-index: 2;
+        }}
 
-    div[data-testid="stMetric"] {
-        background: var(--card-bg);
-        border: 1.5px solid var(--border-color);
-        border-left: 5px solid var(--accent-color);
-        border-radius: 12px;
-        padding: 14px 18px;
-        box-shadow: 0 4px 12px rgba(230, 26, 141, 0.08);
-    }
-    div[data-testid="stMetricValue"] {
-        color: var(--accent-color) !important;
-        font-weight: 800 !important;
-    }
+        /* 2. KEYFRAME ANIMATIONS */
+        @keyframes fadeSlideUp {{
+            0% {{ opacity: 0; transform: translateY(18px); }}
+            100% {{ opacity: 1; transform: translateY(0); }}
+        }}
 
-    div.stButton > button, div.stDownloadButton > button {
-        background: linear-gradient(90deg, #E61A8D 0%, #C2185B 100%) !important;
-        color: #FFFFFF !important;
-        font-weight: 700 !important;
-        border-radius: 10px !important;
-        border: none !important;
-        padding: 10px 20px !important;
-        box-shadow: 0 4px 14px rgba(230, 26, 141, 0.30) !important;
-        transition: all 0.2s ease !important;
-    }
-    div.stButton > button:hover, div.stDownloadButton > button:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 6px 20px rgba(230, 26, 141, 0.45) !important;
-    }
+        @keyframes goldBorderGlow {{
+            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.22), 0 0 0 1px rgba(255, 215, 0, 0.4); }}
+            50% {{ box-shadow: 0 12px 34px rgba(230, 26, 141, 0.42), 0 0 14px rgba(255, 193, 7, 0.75); }}
+            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.22), 0 0 0 1px rgba(255, 215, 0, 0.4); }}
+        }}
 
-    .developer-footer {
-        text-align: center;
-        margin-top: 40px;
-        padding-top: 14px;
-        border-top: 1px dashed var(--border-color);
-        font-size: 13px;
-        color: var(--text-secondary);
-        font-weight: 600;
-    }
-    .developer-footer span {
-        color: var(--accent-color);
-        font-weight: 800;
-    }
-</style>
-""", unsafe_allow_html=True)
+        @keyframes shimmerSweep {{
+            0% {{ background-position: -200% center; }}
+            100% {{ background-position: 200% center; }}
+        }}
+
+        @keyframes radarPulse {{
+            0% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(230, 26, 141, 0.7); }}
+            70% {{ transform: scale(1.05); box-shadow: 0 0 0 14px rgba(230, 26, 141, 0); }}
+            100% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(230, 26, 141, 0); }}
+        }}
+
+        @keyframes floatSparkle {{
+            0%, 100% {{ transform: translateY(0px) rotate(0deg); opacity: 0.75; }}
+            50% {{ transform: translateY(-16px) rotate(180deg); opacity: 1; }}
+        }}
+
+        /* Floating Decorative Sparkles */
+        .bg-sparkle-1, .bg-sparkle-2, .bg-sparkle-3 {{
+            position: fixed;
+            pointer-events: none;
+            z-index: 1;
+            font-size: 20px;
+            animation: floatSparkle 4.5s ease-in-out infinite;
+        }}
+        .bg-sparkle-1 {{ top: 14%; left: 32%; animation-delay: 0s; }}
+        .bg-sparkle-2 {{ top: 28%; right: 34%; animation-delay: 1.5s; }}
+        .bg-sparkle-3 {{ bottom: 18%; left: 36%; animation-delay: 2.8s; }}
+
+        /* 3. BRIGHT CRYSTAL-GLASS HEADER BANNER */
+        .header-banner {{
+            background: linear-gradient(135deg, rgba(255, 255, 255, 0.88) 0%, rgba(255, 240, 247, 0.86) 100%) !important;
+            backdrop-filter: blur(12px) !important;
+            -webkit-backdrop-filter: blur(12px) !important;
+            border: 2px solid #F59E0B !important;
+            border-left: 8px solid #E61A8D !important;
+            border-radius: 18px;
+            padding: 20px 26px;
+            margin-bottom: 18px;
+            animation: fadeSlideUp 0.6s ease-out, goldBorderGlow 3.5s infinite ease-in-out;
+        }}
+        .header-badge {{
+            display: inline-block;
+            background: linear-gradient(90deg, #E61A8D, #AD1457, #E61A8D);
+            background-size: 200% auto;
+            color: #FFFFFF;
+            font-size: 11.5px;
+            font-weight: 800;
+            letter-spacing: 0.8px;
+            padding: 4px 12px;
+            border-radius: 20px;
+            border: 1px solid #FDE047;
+            margin-bottom: 8px;
+            text-transform: uppercase;
+            animation: shimmerSweep 3s linear infinite;
+        }}
+        .header-banner h2 {{
+            margin: 0;
+            background: linear-gradient(90deg, #880E4F 0%, #E61A8D 50%, #AD1457 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-weight: 900;
+            font-size: 23px;
+        }}
+        .header-banner p {{
+            margin: 6px 0 0 0;
+            color: #1E293B !important;
+            font-size: 13.5px;
+            font-weight: 600;
+        }}
+
+        /* 4. BRIGHTENED GLASS UPLOADER & EXPANDER */
+        [data-testid="stFileUploader"], [data-testid="stExpander"] {{
+            background: rgba(255, 255, 255, 0.86) !important;
+            backdrop-filter: blur(12px) !important;
+            border: 2px dashed #E61A8D !important;
+            border-radius: 16px !important;
+            padding: 12px 16px !important;
+            box-shadow: 0 6px 20px rgba(230, 26, 141, 0.14) !important;
+            animation: fadeSlideUp 0.7s ease-out;
+            transition: transform 0.25s ease, border-color 0.25s ease;
+        }}
+        [data-testid="stFileUploader"]:hover {{
+            border-color: #F59E0B !important;
+            transform: translateY(-2px);
+        }}
+
+        /* 5. ANIMATED LIVE PROCESSING CARD (BACKGROUND REMAINS BRIGHT BEHIND IT) */
+        .processing-glass-box {{
+            background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 245, 250, 0.90) 100%) !important;
+            backdrop-filter: blur(14px) !important;
+            border: 2px solid #E61A8D !important;
+            border-radius: 16px;
+            padding: 16px 22px;
+            margin: 14px 0;
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            box-shadow: 0 10px 30px rgba(230, 26, 141, 0.24);
+            animation: fadeSlideUp 0.4s ease-out;
+        }}
+        .pulse-orb {{
+            width: 18px;
+            height: 18px;
+            border-radius: 50%;
+            background: #E61A8D;
+            flex-shrink: 0;
+            animation: radarPulse 1.4s infinite;
+        }}
+        .processing-text {{
+            color: #880E4F !important;
+            font-weight: 800;
+            font-size: 14.5px;
+        }}
+
+        /* 6. ANIMATED METRIC CARDS */
+        div[data-testid="stMetric"] {{
+            background: rgba(255, 255, 255, 0.88) !important;
+            backdrop-filter: blur(12px) !important;
+            border: 1.5px solid #F59E0B !important;
+            border-left: 5px solid #E61A8D !important;
+            border-radius: 14px;
+            padding: 14px 16px;
+            box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);
+            animation: fadeSlideUp 0.6s ease-out;
+            transition: transform 0.25s ease, box-shadow 0.25s ease;
+        }}
+        div[data-testid="stMetric"]:hover {{
+            transform: translateY(-4px) scale(1.02);
+            box-shadow: 0 10px 26px rgba(230, 26, 141, 0.26);
+        }}
+        div[data-testid="stMetricLabel"] p {{
+            color: #475569 !important;
+            font-weight: 800 !important;
+            font-size: 13px !important;
+        }}
+        div[data-testid="stMetricValue"] {{
+            color: #C2185B !important;
+            font-weight: 900 !important;
+        }}
+
+        /* 7. BRIGHT TABLE & INPUT CONTROLS */
+        [data-testid="stDataFrame"], [data-testid="stDataEditor"] {{
+            background: rgba(255, 255, 255, 0.92) !important;
+            backdrop-filter: blur(10px) !important;
+            border-radius: 14px !important;
+            border: 2px solid #F48FB1 !important;
+            padding: 6px !important;
+            box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;
+            animation: fadeSlideUp 0.75s ease-out;
+        }}
+
+        label[data-testid="stWidgetLabel"] p {{
+            color: #880E4F !important;
+            font-weight: 800 !important;
+            background: rgba(255, 255, 255, 0.85);
+            padding: 3px 10px;
+            border-radius: 8px;
+            border: 1px solid #F8BBD0;
+            display: inline-block;
+        }}
+
+        .stTextInput input, .stSelectbox div[data-baseweb="select"] {{
+            background-color: rgba(255, 255, 255, 0.94) !important;
+            border: 1.5px solid #E61A8D !important;
+            border-radius: 10px !important;
+            color: #0F172A !important;
+            font-weight: 700 !important;
+        }}
+
+        /* 8. SHIMMERING ACTION & DOWNLOAD BUTTONS */
+        div.stButton > button, div.stDownloadButton > button {{
+            background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important;
+            background-size: 200% auto !important;
+            color: #FFFFFF !important;
+            font-weight: 800 !important;
+            font-size: 14.5px !important;
+            border-radius: 12px !important;
+            border: 2px solid #FDE047 !important;
+            padding: 12px 22px !important;
+            box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;
+            transition: all 0.25s ease !important;
+        }}
+        div.stButton > button:hover, div.stDownloadButton > button:hover {{
+            background-position: right center !important;
+            transform: translateY(-3px) scale(1.01);
+            box-shadow: 0 10px 28px rgba(230, 26, 141, 0.55) !important;
+        }}
+
+        /* 9. FOOTER CARD */
+        .developer-footer {{
+            text-align: center;
+            margin-top: 32px;
+            padding: 12px 20px;
+            background: rgba(255, 255, 255, 0.88);
+            backdrop-filter: blur(10px);
+            border: 1.5px solid #F59E0B;
+            border-radius: 14px;
+            font-size: 13.5px;
+            color: #1E293B;
+            font-weight: 700;
+            box-shadow: 0 4px 16px rgba(136, 14, 79, 0.12);
+        }}
+        .developer-footer span {{
+            color: #C2185B;
+            font-weight: 900;
+        }}
+    </style>
+
+    <div class="bg-sparkle-1">✨</div>
+    <div class="bg-sparkle-2">🌸</div>
+    <div class="bg-sparkle-3">✨</div>
+    """, unsafe_allow_html=True)
+
+inject_animated_theme()
 
 TARGET_COLUMNS = [
     "Sl.No.",
@@ -233,7 +423,6 @@ def filter_pure_english(raw_text: str, is_name: bool = False) -> str:
                     continue
                 if len(w_clean) == 1 and w_clean not in ['B', 'K', 'M', 'N', 'P', 'R', 'S', 'V']:
                     continue
-                # Strip address edge-bleed tokens (e.g. Sc, Str, Hno, Pur, Col, Baz)
                 if w_clean.lower() in [
                     'colony', 'bazar', 'street', 'road', 'main', 'village', 'thanda',
                     'hno', 'sc', 'st', 'bc', 'oc', 'str', 'col', 'baz', 'pur', 'cc', 'ba', 'pu', 'hn'
@@ -255,8 +444,7 @@ def filter_pure_english(raw_text: str, is_name: bool = False) -> str:
         if clean_words:
             valid_lines.append(" ".join(clean_words))
 
-    result = re.sub(r'\s+', ' ', " ".join(valid_lines)).strip()
-    return result
+    return re.sub(r'\s+', ' ', " ".join(valid_lines)).strip()
 
 def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     if forced_sl is not None:
@@ -438,7 +626,6 @@ def detect_outer_table_box(gray_np: np.ndarray):
     return x_left, y_top, x_right, y_bot
 
 def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int) -> list:
-    """Extracts all populated rows on the page (up to 4) with deterministic Sl.No. = (page - 2)*4 + row_index."""
     pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
     gray_np = np.array(pil_img)
 
@@ -446,7 +633,6 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int) ->
     tw = x_right - x_left
     th = y_bot - y_top
 
-    # Exact column boundaries inside the outer table border (prevents right-edge bleed into Relation Name)
     col_rel = [0.000, 0.043, 0.174, 0.295, 0.483, 0.581, 0.673, 0.754, 0.820, 0.925]
     x_cols = [x_left + int(r * tw) for r in col_rel]
 
@@ -472,29 +658,19 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int) ->
             crop = ImageEnhance.Contrast(crop).enhance(2.2)
             return pytesseract.image_to_string(crop, lang="eng", config="--psm 6").strip()
 
-        # Col 1: Name of Elector (if blank, this slot is empty on the final page)
         name_raw = read_zone(1, 0.0, 0.38)
         if not filter_pure_english(name_raw, is_name=True):
             name_raw = read_zone(1, 0.0, 0.48)
         if not filter_pure_english(name_raw, is_name=True):
             continue
 
-        # Col 2: Relation Name + Tag
         rel_name_raw = read_zone(2, 0.0, 0.38)
         rel_tag_raw = read_zone(2, 0.76, 0.98)
-
-        # Col 3: Address
         addr_raw = read_zone(3, 0.0, 0.38)
-
-        # Col 4 & 5: Qualification & Occupation
         qual_raw = read_zone(4, 0.0, 0.45)
         occ_raw = read_zone(5, 0.0, 0.45)
-
-        # Col 6 & 7: DOB & Gender
         dob_raw = read_zone(6, 0.0, 0.45)
         gen_raw = read_zone(7, 0.0, 0.45)
-
-        # Col 8: EPIC Number & AC
         epic_raw = read_zone(8, 0.0, 0.62)
 
         raw_rec = {
@@ -515,13 +691,12 @@ def extract_page_deterministic(page_png_bytes: bytes, page_num_1indexed: int) ->
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR (PAGE 2 TO LAST PAGE — EXTRACTS ALL ROWS)
+# MASTER EXTRACTION ORCHESTRATOR (LIVE ANIMATED STATUS OVER BRIGHT BACKGROUND)
 # ==============================================================================
-def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
+def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placeholder):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
 
-    # Extract Cover Page (Page 1) Summary Metadata
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
     if total_pages > 0:
         p1_text = doc[0].get_text() or ""
@@ -546,7 +721,15 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
     records_by_sl = {}
     engine_used = "Deterministic 4-Row English OCR"
 
-    # Step A: Attempt Fast Parallel Multi-Key Gemini Vision across all 5 API keys
+    def update_glass_status(msg: str):
+        status_placeholder.markdown(f"""
+        <div class="processing-glass-box">
+            <div class="pulse-orb"></div>
+            <div class="processing-text">{msg}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    # Step A: Attempt Fast Parallel Multi-Key Gemini Vision
     if api_keys:
         batch_size = 6
         batches = []
@@ -568,7 +751,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
             for r in first_rows:
                 records_by_sl[r["Sl.No."]] = r
             progress_bar.progress(1 / max(1, len(batches)))
-            status_text.text(f"⚡ [{engine_used}] Extracted {len(records_by_sl):,} records (1/{len(batches)} batches)...")
+            update_glass_status(f"[{engine_used}] Extracted {len(records_by_sl):,} records (1/{len(batches)} batches)...")
 
             if len(batches) > 1:
                 with ThreadPoolExecutor(max_workers=min(5, len(api_keys))) as ex:
@@ -578,8 +761,8 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
                         for r in b_rows:
                             records_by_sl[r["Sl.No."]] = r
                         progress_bar.progress(idx_f / len(batches))
-                        status_text.text(
-                            f"⚡ [{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)..."
+                        update_glass_status(
+                            f"[{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)..."
                         )
 
     # Step B: Deterministic 4-Row Full Sweep (Processes EVERY page from Page 2 to Last Page)
@@ -593,15 +776,15 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_text):
                 if r["Sl.No."] not in records_by_sl:
                     records_by_sl[r["Sl.No."]] = r
 
-        if step_i % 10 == 0 or step_i == len(target_indices) - 1:
+        if step_i % 6 == 0 or step_i == len(target_indices) - 1:
             progress_bar.progress((step_i + 1) / max(1, len(target_indices)))
-            status_text.text(
-                f"⚡ [{engine_used}] Verified {len(records_by_sl):,} records (Page {p_num_1}/{total_pages})..."
+            update_glass_status(
+                f"[{engine_used}] Scanning & Extracting Electors: {len(records_by_sl):,} rows ready (Page {p_num_1} of {total_pages})..."
             )
 
     doc.close()
-    progress_bar.progress(1.0)
-    status_text.empty()
+    progress_bar.empty()
+    status_placeholder.empty()
 
     df = pd.DataFrame(list(records_by_sl.values()), columns=TARGET_COLUMNS)
     if not df.empty:
@@ -676,8 +859,9 @@ def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
 # ==============================================================================
 st.markdown("""
 <div class="header-banner">
-    <h2>📊 Graduate MLC Electoral Roll — PDF to Clean English Excel Converter</h2>
-    <p>Extracts Page 2 to Last Page with 100% Serial Number Continuity (9 Clean English Columns up to EPIC Number), live row-wise editing, and Excel (.xlsx) / Compressed (.zip) download.</p>
+    <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
+    <h2>📊 Electoral Roll PDF to Clean English Excel Console</h2>
+    <p>Automatically extracts Page 2 to Last Page into 9 clean English columns (Sl.No. through EPIC Number), with live row-wise editing and Excel (.xlsx) / Compressed (.zip) download.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -706,8 +890,8 @@ if uploaded_pdf is not None:
     sig = f"{uploaded_pdf.name}_{uploaded_pdf.size}_{st.session_state.get('custom_api_key', '')}"
     if st.session_state.processed_sig != sig:
         progress = st.progress(0)
-        status = st.empty()
-        df_res, meta_res, eng_used = process_pdf_to_clean_records(uploaded_pdf.getvalue(), progress, status)
+        status_box = st.empty()
+        df_res, meta_res, eng_used = process_pdf_to_clean_records(uploaded_pdf.getvalue(), progress, status_box)
         st.session_state.elector_df = df_res
         st.session_state.part_meta = meta_res
         st.session_state.last_engine = eng_used
@@ -764,7 +948,7 @@ if st.session_state.elector_df is not None and not st.session_state.elector_df.e
     edited_df = st.data_editor(
         view_df,
         use_container_width=True,
-        height=560,
+        height=540,
         num_rows="dynamic",
         column_config={
             "Sl.No.": st.column_config.NumberColumn("Sl.No.", format="%d", step=1)
@@ -814,6 +998,6 @@ elif st.session_state.elector_df is not None and st.session_state.elector_df.emp
 
 st.markdown("""
 <div class="developer-footer">
-    Developed by <span>Sumanth Muthamala</span> | Graduate MLC Electoral Roll Console
+    Developed by <span>Sumanth Muthamala</span> | Revenue Inspector • PA to MLC Khammam
 </div>
 """, unsafe_allow_html=True)
