@@ -3,6 +3,10 @@ import fitz  # PyMuPDF
 import pytesseract
 from PIL import Image, ImageEnhance, ImageOps
 import pandas as pd
+import sqlite3
+import hashlib
+import gc
+import os
 import re
 import io
 import zipfile
@@ -124,6 +128,100 @@ st.markdown("""
     }
 </style>
 """, unsafe_allow_html=True)
+
+CACHE_DB = "/tmp/electoral_roll_cache.db"
+TEMP_PDF_PATH = "/tmp/active_electoral_roll.pdf"
+
+COLUMNS = [
+    "Sl.No.",
+    "Name of Elector",
+    "Name of Father / Mother / Husband",
+    "Address",
+    "Qualification",
+    "Occupation",
+    "Date of Birth",
+    "Male / Female / Third Gender",
+    "EPIC Number of AC (if any)",
+    "PS no. and Sl. No."
+]
+
+# ==============================================================================
+# PERSISTENT DISK CACHE (SURVIVES RERUNS & PREVENTS MEMORY RESET)
+# ==============================================================================
+def init_cache_db():
+    conn = sqlite3.connect(CACHE_DB)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS roll_rows (
+            file_hash TEXT,
+            sl_no INTEGER,
+            elector_name TEXT,
+            relation_name TEXT,
+            address TEXT,
+            qualification TEXT,
+            occupation TEXT,
+            dob TEXT,
+            gender TEXT,
+            epic_no TEXT,
+            ps_sl_no TEXT,
+            PRIMARY KEY (file_hash, sl_no, elector_name)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_cache_db()
+
+def save_rows_to_cache(file_hash: str, rows: list):
+    if not rows:
+        return
+    conn = sqlite3.connect(CACHE_DB)
+    c = conn.cursor()
+    for r in rows:
+        c.execute("""
+            INSERT OR REPLACE INTO roll_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            file_hash,
+            r["Sl.No."],
+            r["Name of Elector"],
+            r["Name of Father / Mother / Husband"],
+            r["Address"],
+            r["Qualification"],
+            r["Occupation"],
+            r["Date of Birth"],
+            r["Male / Female / Third Gender"],
+            r["EPIC Number of AC (if any)"],
+            r["PS no. and Sl. No."]
+        ))
+    conn.commit()
+    conn.close()
+
+def load_rows_from_cache(file_hash: str) -> pd.DataFrame:
+    conn = sqlite3.connect(CACHE_DB)
+    df = pd.read_sql_query("""
+        SELECT 
+            sl_no AS "Sl.No.",
+            elector_name AS "Name of Elector",
+            relation_name AS "Name of Father / Mother / Husband",
+            address AS "Address",
+            qualification AS "Qualification",
+            occupation AS "Occupation",
+            dob AS "Date of Birth",
+            gender AS "Male / Female / Third Gender",
+            epic_no AS "EPIC Number of AC (if any)",
+            ps_sl_no AS "PS no. and Sl. No."
+        FROM roll_rows
+        WHERE file_hash = ?
+        ORDER BY sl_no ASC
+    """, conn, params=(file_hash,))
+    conn.close()
+    return df
+
+def clear_cache_for_hash(file_hash: str):
+    conn = sqlite3.connect(CACHE_DB)
+    conn.execute("DELETE FROM roll_rows WHERE file_hash = ?", (file_hash,))
+    conn.commit()
+    conn.close()
 
 # ==============================================================================
 # CLEAN ENGLISH TEXT & FIELD SANITIZATION
@@ -293,30 +391,28 @@ def parse_epic_and_ps(raw_text: str):
     return epic_col, " | ".join(parts)
 
 # ==============================================================================
-# ULTRA-FAST VECTOR + LOW-CPU FALLBACK EXTRACTION ENGINE
+# SINGLE-PAGE EXTRACTION (CHECKS TABLE BODY FOR VECTOR WORDS BEFORE OCR)
 # ==============================================================================
 def extract_single_page(page: fitz.Page) -> list:
     pw = page.rect.width
     ph = page.rect.height
 
-    # Standard CEO Telangana Form-18 Electoral Roll Column X-Ratios
     x_ratios = [0.025, 0.066, 0.193, 0.317, 0.483, 0.576, 0.663, 0.740, 0.803, 0.903]
     x_cols = [r * pw for r in x_ratios]
 
-    # 4 Elector Rows Y-Ratios
     row_top = 0.198 * ph
     row_bot = 0.882 * ph
     step = (row_bot - row_top) / 4.0
     row_bounds = [(row_top + i * step, row_top + (i + 1) * step) for i in range(4)]
 
-    # 1. Fast Path: Check embedded vector words (< 0.005s, ~0% CPU)
-    native_words = page.get_text("words")
-    has_native = len(native_words) > 35
+    # Check if native words exist INSIDE the table body (not just header/footer)
+    all_words = page.get_text("words")
+    body_words = [w for w in all_words if row_top <= w[1] <= row_bot]
+    has_native_body = len(body_words) >= 12
 
-    # Lazy-render image ONLY if page has no embedded vector text
     rendered_img = None
     scale_x = scale_y = 1.0
-    if not has_native:
+    if not has_native_body:
         pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY)
         rendered_img = Image.open(io.BytesIO(pix.tobytes("png")))
         scale_x = rendered_img.width / pw
@@ -332,15 +428,14 @@ def extract_single_page(page: fitz.Page) -> list:
             cx2 = x_cols[col_idx + 1] - 2
             cell_y2 = cy1 + (cy2 - cy1) * 0.56 if top_only else cy2
 
-            if has_native:
+            if has_native_body:
                 words = [
-                    w for w in native_words
+                    w for w in body_words
                     if w[0] >= (cx1 - 2) and w[2] <= (cx2 + 2)
                     and w[1] >= (cy1 - 2) and w[3] <= (cell_y2 + 2)
                 ]
                 if not words:
                     return ""
-                # Group into lines by vertical Y position
                 words.sort(key=lambda item: (round(item[1] / 6.0), item[0]))
                 lines_out = []
                 cur_y = round(words[0][1] / 6.0)
@@ -399,53 +494,33 @@ def extract_single_page(page: fitz.Page) -> list:
             "PS no. and Sl. No.": ps_sl_no
         })
 
+    if rendered_img is not None:
+        rendered_img.close()
     return records
 
-def process_electoral_roll_pdf(pdf_bytes: bytes, start_page: int, end_page: int, progress_bar, status_text):
-    records = []
+def extract_cover_metadata(pdf_path: str) -> dict:
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
+    try:
+        doc = fitz.open(pdf_path)
+        if len(doc) > 0:
+            p1_text = doc[0].get_text() or ""
+            if len(p1_text.strip()) < 30:
+                pix1 = doc[0].get_pixmap(dpi=120)
+                p1_text = pytesseract.image_to_string(Image.open(io.BytesIO(pix1.tobytes("png"))), lang="eng")
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    total_pdf_pages = len(doc)
-
-    # Extract Cover Page Metadata
-    if total_pdf_pages > 0:
-        p1_text = doc[0].get_text() or ""
-        if len(p1_text.strip()) < 30:
-            pix1 = doc[0].get_pixmap(dpi=120)
-            p1_text = pytesseract.image_to_string(Image.open(io.BytesIO(pix1.tobytes("png"))), lang="eng")
-
-        part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
-        if part_m:
-            part_info["Part No"] = part_m.group(1)
-        mandal_m = re.search(r'Mandal\(s\)\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
-        if mandal_m:
-            part_info["Mandal"] = mandal_m.group(1).strip().split('\n')[0]
-        dist_m = re.search(r'District\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
-        if dist_m:
-            part_info["District"] = dist_m.group(1).strip().split('\n')[0]
-
-    p_start = max(1, start_page) - 1
-    p_end = min(total_pdf_pages, end_page)
-    target_indices = [idx for idx in range(p_start, p_end) if not (idx == 0 and total_pdf_pages > 1)]
-    total_targets = max(1, len(target_indices))
-
-    for step_i, idx in enumerate(target_indices):
-        records.extend(extract_single_page(doc[idx]))
-        if step_i % 10 == 0 or step_i == total_targets - 1:
-            progress_bar.progress((step_i + 1) / total_targets)
-            status_text.text(
-                f"⚡ Extracted {len(records):,} clean English records ({step_i + 1} of {total_targets} pages)..."
-            )
-
-    doc.close()
-    progress_bar.progress(1.0)
-    status_text.empty()
-
-    df = pd.DataFrame(records)
-    if not df.empty:
-        df = df.drop_duplicates(subset=["Sl.No.", "Name of Elector"]).sort_values(by="Sl.No.").reset_index(drop=True)
-    return df, part_info
+            part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
+            if part_m:
+                part_info["Part No"] = part_m.group(1)
+            mandal_m = re.search(r'Mandal\(s\)\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
+            if mandal_m:
+                part_info["Mandal"] = mandal_m.group(1).strip().split('\n')[0]
+            dist_m = re.search(r'District\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
+            if dist_m:
+                part_info["District"] = dist_m.group(1).strip().split('\n')[0]
+        doc.close()
+    except Exception:
+        pass
+    return part_info
 
 # ==============================================================================
 # FORMATTED EXCEL & COMPRESSED ZIP GENERATORS
@@ -510,19 +585,29 @@ def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
     return zip_buffer.getvalue()
 
 # ==============================================================================
-# MAIN APPLICATION UI (DIRECT UNLIMITED ACCESS)
+# MAIN APPLICATION UI (CHUNKED AUTO-RESUMING PIPELINE)
 # ==============================================================================
 st.markdown("""
 <div class="header-banner">
     <h2>📊 Graduate MLC Electoral Roll — Clean English Excel Converter</h2>
-    <p>Extracts clean, error-free English rows from Constituency Electoral Roll PDFs with live row-wise editing and Excel (.xlsx) / Compressed (.zip) download.</p>
+    <p>Auto-saving chunked extraction engine: processes unlimited pages safely with zero memory resets, live row-wise editing, and Excel (.xlsx) / Compressed (.zip) download.</p>
 </div>
 """, unsafe_allow_html=True)
 
-if "elector_df" not in st.session_state:
-    st.session_state.elector_df = None
-if "part_meta" not in st.session_state:
-    st.session_state.part_meta = {}
+# Session State Keys
+defaults = {
+    "active_file_hash": "",
+    "active_file_name": "",
+    "total_pages": 0,
+    "part_meta": {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"},
+    "is_running": False,
+    "cursor_page": 2,
+    "target_end_page": 2,
+    "target_start_page": 2,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 uploaded_pdf = st.file_uploader(
     "📁 Attach Electoral Roll PDF File (Unlimited Pages Supported)",
@@ -531,125 +616,191 @@ uploaded_pdf = st.file_uploader(
 )
 
 if uploaded_pdf is not None:
-    pdf_raw_bytes = uploaded_pdf.getvalue()
-    with fitz.open(stream=pdf_raw_bytes, filetype="pdf") as tmp_doc:
-        total_pages_in_pdf = len(tmp_doc)
+    file_sig = hashlib.md5(f"{uploaded_pdf.name}_{uploaded_pdf.size}".encode()).hexdigest()
 
+    # Save PDF to disk once to keep RAM usage near zero
+    if st.session_state.active_file_hash != file_sig or not os.path.exists(TEMP_PDF_PATH):
+        with open(TEMP_PDF_PATH, "wb") as f:
+            f.write(uploaded_pdf.getbuffer())
+        with fitz.open(TEMP_PDF_PATH) as tmp_doc:
+            num_pages = len(tmp_doc)
+        st.session_state.active_file_hash = file_sig
+        st.session_state.active_file_name = uploaded_pdf.name
+        st.session_state.total_pages = num_pages
+        st.session_state.part_meta = extract_cover_metadata(TEMP_PDF_PATH)
+        st.session_state.is_running = False
+        st.session_state.cursor_page = 2 if num_pages > 1 else 1
+        gc.collect()
+
+    total_pages_in_pdf = st.session_state.total_pages
     st.info(f"📄 Loaded **{uploaded_pdf.name}** ({total_pages_in_pdf} Pages detected).")
 
-    col_p1, col_p2, col_btn = st.columns([1, 1, 1.5])
+    col_p1, col_p2, col_btn, col_stop = st.columns([1, 1, 1.4, 0.8])
     with col_p1:
-        start_pg = st.number_input("Start Page", min_value=1, max_value=total_pages_in_pdf, value=2 if total_pages_in_pdf > 1 else 1)
+        start_pg = st.number_input(
+            "Start Page",
+            min_value=1,
+            max_value=total_pages_in_pdf,
+            value=2 if total_pages_in_pdf > 1 else 1,
+            disabled=st.session_state.is_running
+        )
     with col_p2:
-        end_pg = st.number_input("End Page", min_value=1, max_value=total_pages_in_pdf, value=total_pages_in_pdf)
+        end_pg = st.number_input(
+            "End Page",
+            min_value=1,
+            max_value=total_pages_in_pdf,
+            value=total_pages_in_pdf,
+            disabled=st.session_state.is_running
+        )
     with col_btn:
         st.write("")
         st.write("")
-        run_extraction = st.button("🚀 Extract & Convert to Clean Excel", use_container_width=True)
+        if st.button("🚀 Start / Resume Full Extraction", use_container_width=True, disabled=st.session_state.is_running):
+            if start_pg > end_pg:
+                st.error("Start Page cannot be greater than End Page.")
+            else:
+                st.session_state.target_start_page = int(start_pg)
+                st.session_state.target_end_page = int(end_pg)
+                if st.session_state.cursor_page < int(start_pg) or st.session_state.cursor_page > int(end_pg):
+                    st.session_state.cursor_page = int(start_pg)
+                st.session_state.is_running = True
+                st.rerun()
 
-    if run_extraction:
-        if start_pg > end_pg:
-            st.error("Start Page cannot be greater than End Page.")
+    with col_stop:
+        st.write("")
+        st.write("")
+        if st.session_state.is_running:
+            if st.button("⏹️ Pause", use_container_width=True):
+                st.session_state.is_running = False
+                st.rerun()
         else:
-            progress = st.progress(0)
-            status = st.empty()
-            df_extracted, meta = process_electoral_roll_pdf(
-                pdf_raw_bytes,
-                int(start_pg),
-                int(end_pg),
-                progress,
-                status
-            )
-            st.session_state.elector_df = df_extracted
-            st.session_state.part_meta = meta
+            if st.button("🗑️ Reset Cache", use_container_width=True):
+                clear_cache_for_hash(st.session_state.active_file_hash)
+                st.session_state.cursor_page = int(start_pg)
+                st.rerun()
+
+    # ==========================================================================
+    # CHUNKED AUTO-ADVANCING EXTRACTION LOOP (15 PAGES PER CYCLE -> ZERO CRASH)
+    # ==========================================================================
+    if st.session_state.is_running and os.path.exists(TEMP_PDF_PATH):
+        cur_p = st.session_state.cursor_page
+        end_p = st.session_state.target_end_page
+        start_p = st.session_state.target_start_page
+        total_span = max(1, (end_p - start_p + 1))
+
+        if cur_p <= end_p:
+            chunk_size = 15
+            chunk_end = min(cur_p + chunk_size - 1, end_p)
+
+            pct_done = min(1.0, max(0.0, (cur_p - start_p) / total_span))
+            st.progress(pct_done)
+            st.warning(f"⚡ Extracting Pages **{cur_p} to {chunk_end}** of **{end_p}** (Auto-saving to disk so progress never resets)...")
+
+            doc = fitz.open(TEMP_PDF_PATH)
+            chunk_records = []
+            for p_num in range(cur_p, chunk_end + 1):
+                if p_num == 1 and total_pages_in_pdf > 1:
+                    continue
+                chunk_records.extend(extract_single_page(doc[p_num - 1]))
+            doc.close()
+
+            save_rows_to_cache(st.session_state.active_file_hash, chunk_records)
+            gc.collect()
+
+            if chunk_end >= end_p:
+                st.session_state.is_running = False
+                st.session_state.cursor_page = end_p + 1
+            else:
+                st.session_state.cursor_page = chunk_end + 1
+
+            st.rerun()
+        else:
+            st.session_state.is_running = False
             st.rerun()
 
-if st.session_state.elector_df is not None and not st.session_state.elector_df.empty:
-    df_current = st.session_state.elector_df
+# ==============================================================================
+# DISPLAY SAVED RECORDS FROM DISK CACHE + EDITABLE SHEET + EXCEL / ZIP EXPORT
+# ==============================================================================
+if st.session_state.active_file_hash:
+    df_current = load_rows_from_cache(st.session_state.active_file_hash)
     meta = st.session_state.part_meta
 
-    m1, m2, m3, m4, m5 = st.columns(5)
-    total_electors = len(df_current)
-    male_count = len(df_current[df_current["Male / Female / Third Gender"] == "Male"])
-    female_count = len(df_current[df_current["Male / Female / Third Gender"] == "Female"])
-    part_no = meta.get("Part No", "N/A")
-    mandal_name = meta.get("Mandal", "N/A")
+    if not df_current.empty:
+        if not st.session_state.is_running and st.session_state.cursor_page > st.session_state.target_end_page and st.session_state.target_end_page > 2:
+            st.success(f"✅ Extraction Complete! **{len(df_current):,}** clean English voter records ready.")
 
-    m1.metric("Extracted Electors", f"{total_electors:,}")
-    m2.metric("Male Voters", f"{male_count:,}")
-    m3.metric("Female Voters", f"{female_count:,}")
-    m4.metric("Part Number", f"{part_no}")
-    m5.metric("Mandal", f"{mandal_name}")
+        m1, m2, m3, m4, m5 = st.columns(5)
+        total_electors = len(df_current)
+        male_count = len(df_current[df_current["Male / Female / Third Gender"] == "Male"])
+        female_count = len(df_current[df_current["Male / Female / Third Gender"] == "Female"])
+        part_no = meta.get("Part No", "N/A")
+        mandal_name = meta.get("Mandal", "N/A")
 
-    st.divider()
+        m1.metric("Extracted Electors", f"{total_electors:,}")
+        m2.metric("Male Voters", f"{male_count:,}")
+        m3.metric("Female Voters", f"{female_count:,}")
+        m4.metric("Part Number", f"{part_no}")
+        m5.metric("Mandal", f"{mandal_name}")
 
-    f_col1, f_col2 = st.columns([2, 1])
-    with f_col1:
-        search_query = st.text_input(
-            "🔍 Search Elector Name, Relation, Address, or EPIC Number:",
-            placeholder="Type name, EPIC (e.g. RQN1008408), or village..."
+        st.divider()
+
+        f_col1, f_col2 = st.columns([2, 1])
+        with f_col1:
+            search_query = st.text_input(
+                "🔍 Search Elector Name, Relation, Address, or EPIC Number:",
+                placeholder="Type name, EPIC (e.g. RQN1008408), or village..."
+            )
+        with f_col2:
+            gender_filter = st.selectbox(
+                "Filter by Gender:",
+                ["All", "Male", "Female", "Third Gender"]
+            )
+
+        view_df = df_current.copy()
+        if gender_filter != "All":
+            view_df = view_df[view_df["Male / Female / Third Gender"] == gender_filter]
+        if search_query.strip():
+            q = search_query.strip().lower()
+            mask = view_df.apply(lambda r: r.astype(str).str.lower().str.contains(q, regex=False).any(), axis=1)
+            view_df = view_df[mask]
+
+        st.markdown("### ✏️ Editable Electoral Roll Sheet (Click any cell to edit, add, or delete rows)")
+        edited_df = st.data_editor(
+            view_df,
+            use_container_width=True,
+            height=540,
+            num_rows="dynamic",
+            key="editable_elector_sheet"
         )
-    with f_col2:
-        gender_filter = st.selectbox(
-            "Filter by Gender:",
-            ["All", "Male", "Female", "Third Gender"]
-        )
 
-    view_df = df_current.copy()
-    if gender_filter != "All":
-        view_df = view_df[view_df["Male / Female / Third Gender"] == gender_filter]
-    if search_query.strip():
-        q = search_query.strip().lower()
-        mask = view_df.apply(lambda r: r.astype(str).str.lower().str.contains(q, regex=False).any(), axis=1)
-        view_df = view_df[mask]
+        st.divider()
 
-    st.markdown("### ✏️ Editable Electoral Roll Sheet (Click any cell to edit, add, or delete rows)")
-    edited_df = st.data_editor(
-        view_df,
-        use_container_width=True,
-        height=540,
-        num_rows="dynamic",
-        key="editable_elector_sheet"
-    )
+        st.markdown("### 📥 Export & Download Options")
+        base_name = st.session_state.active_file_name.rsplit(".", 1)[0] if st.session_state.active_file_name else f"Electoral_Roll_Part_{part_no}"
+        timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M")
+        excel_filename = f"{base_name}_Clean_English_{timestamp_tag}.xlsx"
+        zip_filename = f"{base_name}_Compressed_{timestamp_tag}.zip"
 
-    if not search_query.strip() and gender_filter == "All":
-        st.session_state.elector_df = edited_df
+        excel_data = build_excel_bytes(edited_df)
+        zip_data = build_zip_bytes(excel_data, excel_filename)
 
-    st.divider()
-
-    st.markdown("### 📥 Export & Download Options")
-    base_name = uploaded_pdf.name.rsplit(".", 1)[0] if uploaded_pdf else f"Electoral_Roll_Part_{part_no}"
-    timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M")
-    excel_filename = f"{base_name}_Clean_English_{timestamp_tag}.xlsx"
-    zip_filename = f"{base_name}_Compressed_{timestamp_tag}.zip"
-
-    excel_data = build_excel_bytes(edited_df)
-    zip_data = build_zip_bytes(excel_data, excel_filename)
-
-    dl_col1, dl_col2, dl_col3 = st.columns([1.2, 1.2, 1])
-    with dl_col1:
-        st.download_button(
-            label=f"📗 Download Clean Excel (.xlsx) — {len(edited_df):,} Rows",
-            data=excel_data,
-            file_name=excel_filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
-        )
-    with dl_col2:
-        st.download_button(
-            label=f"🗜️ Download Compressed File (.zip) — Fast Share",
-            data=zip_data,
-            file_name=zip_filename,
-            mime="application/zip",
-            use_container_width=True
-        )
-    with dl_col3:
-        if st.button("🔄 Clear & Reset Sheet", use_container_width=True):
-            st.session_state.elector_df = None
-            st.rerun()
-
-elif st.session_state.elector_df is not None and st.session_state.elector_df.empty:
-    st.warning("⚠️ No elector rows could be read in the selected page range. Please verify the pages contain the standard 10-column electoral roll table.")
+        dl_col1, dl_col2 = st.columns(2)
+        with dl_col1:
+            st.download_button(
+                label=f"📗 Download Clean Excel (.xlsx) — {len(edited_df):,} Rows",
+                data=excel_data,
+                file_name=excel_filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+        with dl_col2:
+            st.download_button(
+                label=f"🗜️ Download Compressed File (.zip) — Fast Share",
+                data=zip_data,
+                file_name=zip_filename,
+                mime="application/zip",
+                use_container_width=True
+            )
 
 st.markdown("""
 <div class="developer-footer">
