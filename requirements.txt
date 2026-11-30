@@ -1,8 +1,4 @@
 streamlit
-pypdf
+pdfplumber
 pandas
-gspread
-google-auth
-pillow
-pytesseract
-requests
+openpyxl
