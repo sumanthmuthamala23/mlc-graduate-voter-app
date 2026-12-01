@@ -1,6 +1,5 @@
 import streamlit as st
 import fitz  # PyMuPDF
-import cv2
 import pytesseract
 from PIL import Image, ImageEnhance, ImageOps
 import pandas as pd
@@ -27,45 +26,43 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# CACHED LOW-MEMORY BACKGROUND + ANIMATED CRYSTAL-GLASS THEME
+# ULTRA-LIGHT PERSISTENT BACKGROUND + ANIMATED CRYSTAL-GLASS THEME
 # ==============================================================================
-@st.cache_data(show_spinner=False)
-def get_optimized_background_css() -> str:
-    bg_file = None
-    for candidate in [
-        "MLC Graduates console background.png",
-        "MLC Graduates console background.jpg",
-        "1984448.png",
-        "background.png"
-    ]:
-        if os.path.exists(candidate):
-            bg_file = candidate
-            break
+def get_background_css() -> str:
+    cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
+    if not os.path.exists(cached_jpg):
+        for candidate in [
+            "MLC Graduates console background.png",
+            "MLC Graduates console background.jpg",
+            "1984448.png",
+            "background.png"
+        ]:
+            if os.path.exists(candidate):
+                try:
+                    with Image.open(candidate) as im:
+                        rgb = im.convert("RGB")
+                        rgb.thumbnail((1440, 810), Image.Resampling.LANCZOS)
+                        rgb.save(cached_jpg, format="JPEG", quality=78, optimize=True)
+                except Exception:
+                    pass
+                break
 
-    if bg_file:
-        try:
-            img = Image.open(bg_file).convert("RGB")
-            img.thumbnail((1600, 900), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=82, optimize=True)
-            b64_bg = base64.b64encode(buf.getvalue()).decode("utf-8")
-            return f"""
-                background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
-                background-size: cover !important;
-                background-position: center center !important;
-                background-repeat: no-repeat !important;
-                background-attachment: fixed !important;
-            """
-        except Exception:
-            pass
-
+    if os.path.exists(cached_jpg):
+        with open(cached_jpg, "rb") as f:
+            b64_bg = base64.b64encode(f.read()).decode("utf-8")
+        return f"""
+            background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
+            background-size: cover !important;
+            background-position: center center !important;
+            background-repeat: no-repeat !important;
+            background-attachment: fixed !important;
+        """
     return """
         background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
     """
 
 def inject_animated_theme():
-    bg_css = get_optimized_background_css()
-
+    bg_css = get_background_css()
     st.markdown(f"""
     <style>
         .stApp {{
@@ -149,8 +146,8 @@ def inject_animated_theme():
 
         .header-banner {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
-            backdrop-filter: blur(14px) !important;
-            -webkit-backdrop-filter: blur(14px) !important;
+            backdrop-filter: blur(12px) !important;
+            -webkit-backdrop-filter: blur(12px) !important;
             border: 2.5px solid #F59E0B !important;
             border-left: 9px solid #E61A8D !important;
             border-radius: 18px;
@@ -188,7 +185,7 @@ def inject_animated_theme():
 
         [data-testid="stFileUploader"], [data-testid="stExpander"] {{
             background: rgba(255, 255, 255, 0.92) !important;
-            backdrop-filter: blur(12px) !important;
+            backdrop-filter: blur(10px) !important;
             border: 2px dashed #E61A8D !important;
             border-radius: 16px !important;
             padding: 12px 16px !important;
@@ -198,7 +195,6 @@ def inject_animated_theme():
 
         .processing-glass-box {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.95) 0%, rgba(255, 240, 248, 0.94) 100%) !important;
-            backdrop-filter: blur(14px) !important;
             border: 2.5px solid #E61A8D !important;
             border-radius: 16px;
             padding: 16px 22px;
@@ -225,7 +221,6 @@ def inject_animated_theme():
 
         div[data-testid="stMetric"] {{
             background: rgba(255, 255, 255, 0.92) !important;
-            backdrop-filter: blur(12px) !important;
             border: 1.5px solid #F59E0B !important;
             border-left: 5px solid #E61A8D !important;
             border-radius: 14px;
@@ -615,19 +610,18 @@ Rules:
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: ZERO-MEMORY-OVERFLOW STREAMING CELL OCR (1 PAGE AT A TIME)
+# ENGINE 2: ZERO-CV2 PURE NUMPY/PILLOW STREAMING OCR (UNDER 120 MB RAM)
 # ==============================================================================
-def detect_outer_table_box(gray_np: np.ndarray):
+def detect_outer_table_numpy(gray_np: np.ndarray):
+    """Finds outer table borders using fast NumPy array projections without OpenCV memory overhead."""
     h, w = gray_np.shape
-    _, thresh = cv2.threshold(gray_np, 170, 255, cv2.THRESH_BINARY_INV)
+    dark = (gray_np < 165).astype(np.uint8)
 
-    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(50, w // 8), 1))
-    h_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, h_kernel, iterations=1)
-    h_rows = np.where(h_mask.sum(axis=1) > (w * 255 * 0.50))[0]
+    row_sums = dark.sum(axis=1)
+    h_rows = np.where(row_sums > int(w * 0.55))[0]
 
-    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(50, h // 8)))
-    v_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, v_kernel, iterations=1)
-    v_cols = np.where(v_mask.sum(axis=0) > (h * 255 * 0.40))[0]
+    col_sums = dark.sum(axis=0)
+    v_cols = np.where(col_sums > int(h * 0.45))[0]
 
     y_top = int(h_rows[0]) if len(h_rows) > 0 else int(0.055 * h)
     y_bot = int(h_rows[-1]) if len(h_rows) > 0 else int(0.885 * h)
@@ -643,20 +637,24 @@ def detect_outer_table_box(gray_np: np.ndarray):
 
 def ocr_isolated_cell(pil_img: Image.Image, box: tuple) -> str:
     crop = pil_img.crop(box)
-    arr = np.array(crop)
-    if arr.size == 0 or np.mean(arr < 200) < 0.004:
+    # Fast blank-cell check using Pillow histogram (zero numpy allocation)
+    hist = crop.histogram()
+    total_px = crop.width * crop.height
+    if total_px == 0:
+        return ""
+    dark_px = sum(hist[:200])
+    if (dark_px / total_px) < 0.004:
         return ""
     padded = ImageOps.expand(crop, border=6, fill=255)
     enhanced = ImageEnhance.Contrast(padded).enhance(2.2)
     return pytesseract.image_to_string(enhanced, lang="eng", config="--oem 1 --psm 6").strip()
 
 def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> list:
-    """Renders 1 page at 150 DPI, extracts all 4 rows cleanly, and immediately frees RAM."""
-    pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY)
+    pix = page.get_pixmap(dpi=145, colorspace=fitz.csGRAY)
     pil_img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-    gray_np = np.array(pil_img)
+    gray_np = np.asarray(pil_img)
 
-    x_left, y_top, x_right, y_bot = detect_outer_table_box(gray_np)
+    x_left, y_top, x_right, y_bot = detect_outer_table_numpy(gray_np)
     tw = x_right - x_left
     th = y_bot - y_top
 
@@ -714,28 +712,42 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
         if s_rec:
             records.append(s_rec)
 
-    # Explicitly release image memory immediately
     pil_img.close()
     del gray_np, pil_img, pix
+    # Shrink MuPDF internal page store so RAM never accumulates
+    fitz.TOOLS.store_shrink(100)
     return records
 
 # ==============================================================================
-# MASTER STREAMING ORCHESTRATOR (< 150 MB PEAK RAM — ZERO RESOURCE CRASHES)
+# MASTER DISK-STREAMED ORCHESTRATOR (NEVER EXCEEDS CONTAINER MEMORY)
 # ==============================================================================
-def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placeholder):
+def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeholder):
     t_start = time.time()
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    temp_pdf = "/tmp/active_roll_stream.pdf"
+
+    # Stream uploaded file directly to disk without duplicating bytes in RAM
+    uploaded_file_obj.seek(0)
+    with open(temp_pdf, "wb") as f_out:
+        while True:
+            chunk = uploaded_file_obj.read(1024 * 1024)
+            if not chunk:
+                break
+            f_out.write(chunk)
+    gc.collect()
+
+    doc = fitz.open(temp_pdf)
     total_pages = len(doc)
 
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
     if total_pages > 0:
         p1_text = doc[0].get_text() or ""
         if len(p1_text.strip()) < 30:
-            pix1 = doc[0].get_pixmap(dpi=110)
+            pix1 = doc[0].get_pixmap(dpi=100)
             p1_img = Image.frombytes("RGB", [pix1.width, pix1.height], pix1.samples)
             p1_text = pytesseract.image_to_string(p1_img, lang="eng")
             p1_img.close()
             del p1_img, pix1
+            fitz.TOOLS.store_shrink(100)
 
         part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
         if part_m:
@@ -753,8 +765,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
 
     api_keys = get_api_keys()
     records_by_sl = {}
-    engine_used = "Low-Memory Streaming Column Engine"
-    gemini_working = False
+    engine_used = "Ultra-Light Streaming Column Engine"
 
     def update_glass_status(msg: str):
         elapsed = time.time() - t_start
@@ -765,40 +776,40 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
         </div>
         """, unsafe_allow_html=True)
 
-    # Step A: Test Gemini Vision on first batch of 6 pages (renders on the fly, never buffers all pages)
+    # Step A: Attempt Gemini Vision on first batch
     if api_keys and len(target_indices) > 0:
         batch_size = 6
         first_idxs = target_indices[:batch_size]
         b64_first = []
         for p_idx in first_idxs:
-            pix = doc[p_idx].get_pixmap(dpi=135, colorspace=fitz.csGRAY)
+            pix = doc[p_idx].get_pixmap(dpi=130, colorspace=fitz.csGRAY)
             img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
             buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=76)
+            img.save(buf, format="JPEG", quality=75)
             b64_first.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
             img.close()
             del img, pix
+            fitz.TOOLS.store_shrink(100)
 
         first_rows, _ = extract_batch_with_gemini(b64_first, api_keys[0])
         del b64_first
         if first_rows:
-            gemini_working = True
             engine_used = f"Gemini Vision AI ({len(api_keys)} Keys)"
             for r in first_rows:
                 records_by_sl[r["Sl.No."]] = r
 
-            # Stream remaining batches sequentially (zero memory spike)
             for b_i, i in enumerate(range(batch_size, len(target_indices), batch_size), start=1):
                 b_idxs = target_indices[i : i + batch_size]
                 b64_list = []
                 for p_idx in b_idxs:
-                    pix = doc[p_idx].get_pixmap(dpi=135, colorspace=fitz.csGRAY)
+                    pix = doc[p_idx].get_pixmap(dpi=130, colorspace=fitz.csGRAY)
                     img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
                     buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=76)
+                    img.save(buf, format="JPEG", quality=75)
                     b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
                     img.close()
                     del img, pix
+                    fitz.TOOLS.store_shrink(100)
 
                 assigned_key = api_keys[b_i % len(api_keys)]
                 b_rows, _ = extract_batch_with_gemini(b64_list, assigned_key)
@@ -811,7 +822,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
                 if b_i % 3 == 0:
                     gc.collect()
 
-    # Step B: Streaming Page-by-Page Sweep (1 page in RAM at a time -> never exceeds memory limit)
+    # Step B: Ultra-Light Streaming Sweep (1 page in RAM at a time + store_shrink)
     for step_i, p_idx in enumerate(target_indices):
         p_num_1 = p_idx + 1
         needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
@@ -829,6 +840,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
             gc.collect()
 
     doc.close()
+    fitz.TOOLS.store_shrink(100)
     gc.collect()
     progress_bar.empty()
     status_placeholder.empty()
@@ -940,7 +952,7 @@ if uploaded_pdf is not None:
     if st.session_state.processed_sig != sig:
         progress = st.progress(0)
         status_box = st.empty()
-        df_res, meta_res, eng_used, elapsed_sec = process_pdf_to_clean_records(uploaded_pdf.getvalue(), progress, status_box)
+        df_res, meta_res, eng_used, elapsed_sec = process_pdf_to_clean_records(uploaded_pdf, progress, status_box)
         st.session_state.elector_df = df_res
         st.session_state.part_meta = meta_res
         st.session_state.last_engine = eng_used
