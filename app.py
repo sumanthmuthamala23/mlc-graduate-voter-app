@@ -2,7 +2,7 @@ import streamlit as st
 import fitz  # PyMuPDF
 import cv2
 import pytesseract
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageOps, ImageDraw
 import pandas as pd
 import numpy as np
 import re
@@ -71,7 +71,6 @@ def inject_animated_theme():
             background: transparent !important;
         }}
 
-        /* Prevent Streamlit from dimming/fading widgets during active runs */
         [data-testid="stAppViewBlockContainer"],
         .main,
         div[data-stale="true"],
@@ -380,43 +379,32 @@ def get_api_keys() -> list:
 # EXACT PDF ADDRESS PURIFICATION & ENGLISH SANITIZATION
 # ==============================================================================
 def purify_pdf_address(raw_text: str) -> str:
-    """Preserves exact English address as printed in the PDF (house numbers, slashes, commas, village/mandal/colony) while removing Telugu script."""
+    """Preserves exact English address as printed in the PDF while removing Telugu script."""
     if not raw_text:
         return ""
-    # Strip Telugu Unicode range (\u0C00-\u0C7F)
     txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
-    # Keep printable ASCII
     txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
 
     cleaned_lines = []
     for line in txt.split('\n'):
-        # Remove leading/trailing table border pipes or brackets
         line = re.sub(r'^[\|\[\]\{\}\\]+|[\|\[\]\{\}\\]+$', '', line).strip()
         if not line:
             continue
-
-        # Keep valid English address tokens; drop single-char border noise or pure garbage symbols
         tokens = []
         for tok in line.split():
             tok_clean = re.sub(r'^[\|\[\]\{\}]+|[\|\[\]\{\}]+$', '', tok)
-            if not tok_clean:
+            if not tok_clean or tok_clean in ['|', ']', '[', '{', '}', '~', '`', '---', '===', '___']:
                 continue
-            # Drop isolated border reads like '|' or ']'
-            if tok_clean in ['|', ']', '[', '{', '}', '~', '`']:
-                continue
-            # Drop stray 2-3 char lowercase OCR gibberish produced from Telugu loops
             if re.fullmatch(r'[a-z]{2,4}', tok_clean) and tok_clean not in [
                 'and', 'of', 'in', 'at', 'to', 'no', 'st', 'rd', 'nd', 'th',
                 'near', 'opp', 'road', 'main', 'post', 'dist', 'ward', 'gp', 'hno', 'bc', 'sc', 'oc', 'vtc'
             ]:
                 continue
             tokens.append(tok_clean)
-
         if tokens:
             cleaned_lines.append(" ".join(tokens))
 
     addr = re.sub(r'\s+', ' ', " ".join(cleaned_lines)).strip()
-    # Clean spacing around commas and hyphens to match crisp PDF formatting
     addr = re.sub(r'\s*,\s*', ', ', addr)
     addr = re.sub(r',+', ',', addr).strip(' ,')
     return addr
@@ -489,7 +477,11 @@ def filter_clean_field(raw_text: str) -> str:
         return ""
     txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
     txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
-    lines = [re.sub(r'^[\|\[\]\{\}\/\\]+|[\|\[\]\{\}\/\\]+$', '', l).strip() for l in txt.split('\n') if l.strip()]
+    lines = [
+        re.sub(r'^[\|\[\]\{\}\/\\]+|[\|\[\]\{\}\/\\]+$', '', l).strip()
+        for l in txt.split('\n')
+        if l.strip() and not set(l.strip()) <= {'-', '=', '_', '|', '.'}
+    ]
     return re.sub(r'\s+', ' ', " ".join(lines)).strip()
 
 def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
@@ -514,7 +506,6 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     rel_name = filter_pure_english_name(rel_raw)
     rel = f"{rel_name} ({rel_type})" if (rel_type and rel_name) else rel_name
 
-    # Exact purified PDF address
     addr = purify_pdf_address(rec.get("Address", ""))
     qual = filter_clean_field(rec.get("Qualification", ""))
     occ = filter_clean_field(rec.get("Occupation", ""))
@@ -567,7 +558,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     }
 
 # ==============================================================================
-# ENGINE 1: PARALLEL MULTI-KEY GEMINI VISION (SUPPORTS AQ.Ab... & AIzaSy...)
+# ENGINE 1: PARALLEL MULTI-KEY GEMINI VISION
 # ==============================================================================
 def extract_batch_with_gemini(page_images_b64: list, assigned_key: str):
     if not assigned_key or not page_images_b64:
@@ -642,15 +633,38 @@ Rules:
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: LIGHTNING-SPEED SINGLE-PASS COMPOSITE PAGE OCR (1 CALL PER PAGE!)
+# ENGINE 2: SINGLE-PASS BAR-SEPARATED COMPOSITE PAGE OCR (ZERO REGEX MISSES!)
 # ==============================================================================
-def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: int) -> list:
-    """Combines all 4 rows of a page into a single tagged composite strip so Tesseract runs ONCE per page (15x faster)."""
-    pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
-    w, h = pil_img.size
+def detect_outer_table_box(gray_np: np.ndarray):
+    h, w = gray_np.shape
+    _, thresh = cv2.threshold(gray_np, 170, 255, cv2.THRESH_BINARY_INV)
 
-    # Calibrated outer table boundaries for CEO Telangana Landscape Form-18 Rolls
-    x_left, y_top, x_right, y_bot = int(0.025 * w), int(0.055 * h), int(0.974 * w), int(0.885 * h)
+    h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(50, w // 8), 1))
+    h_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, h_kernel, iterations=1)
+    h_rows = np.where(h_mask.sum(axis=1) > (w * 255 * 0.50))[0]
+
+    v_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, max(50, h // 8)))
+    v_mask = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, v_kernel, iterations=1)
+    v_cols = np.where(v_mask.sum(axis=0) > (h * 255 * 0.40))[0]
+
+    y_top = int(h_rows[0]) if len(h_rows) > 0 else int(0.055 * h)
+    y_bot = int(h_rows[-1]) if len(h_rows) > 0 else int(0.885 * h)
+    x_left = int(v_cols[0]) if len(v_cols) > 0 else int(0.025 * w)
+    x_right = int(v_cols[-1]) if len(v_cols) > 0 else int(0.974 * w)
+
+    if (y_bot - y_top) < int(0.65 * h):
+        y_top, y_bot = int(0.055 * h), int(0.885 * h)
+    if (x_right - x_left) < int(0.85 * w):
+        x_left, x_right = int(0.025 * w), int(0.974 * w)
+
+    return x_left, y_top, x_right, y_bot
+
+def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: int) -> list:
+    """Packs all 36 field crops of a page separated by solid black divider bars so Tesseract reads the whole page in 1 fast pass."""
+    pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
+    gray_np = np.array(pil_img)
+
+    x_left, y_top, x_right, y_bot = detect_outer_table_box(gray_np)
     tw = x_right - x_left
     th = y_bot - y_top
 
@@ -660,26 +674,8 @@ def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: 
     body_top = y_top + int(0.172 * th)
     row_h = (y_bot - body_top) / 4.0
 
-    # Build a single vertical stack of labeled field strips for the entire page
-    strips = []
-    strip_w = 520
-    line_h = 46
-
-    def add_labeled_crop(tag: str, box: tuple):
-        crop = pil_img.crop(box)
-        cw, ch = crop.size
-        if cw <= 2 or ch <= 2:
-            return
-        scale = min((strip_w - 110) / cw, (line_h - 6) / ch)
-        new_w = max(1, int(cw * scale))
-        new_h = max(1, int(ch * scale))
-        resized = crop.resize((new_w, new_h), Image.Resampling.BILINEAR)
-        resized = ImageEnhance.Contrast(resized).enhance(2.2)
-
-        canvas = Image.new("L", (strip_w, line_h), 255)
-        canvas.paste(resized, (105, (line_h - new_h) // 2))
-        strips.append((tag, canvas))
-
+    # 9 fields per row x 4 rows = 36 slots in exact fixed order
+    slot_specs = []
     for r_i in range(4):
         ry1 = int(body_top + r_i * row_h) + 4
         ry2 = int(body_top + (r_i + 1) * row_h) - 4
@@ -695,57 +691,83 @@ def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: 
                 ry1 + int(rh * y1_f)
             )
 
-        # Capture exact English zones for row r_i
-        add_labeled_crop(f"R{r_i}_NM", box_for(1, 0.00, 0.42))
-        add_labeled_crop(f"R{r_i}_RN", box_for(2, 0.00, 0.42))
-        add_labeled_crop(f"R{r_i}_RT", box_for(2, 0.76, 0.98))
-        add_labeled_crop(f"R{r_i}_AD", box_for(3, 0.00, 0.44))
-        add_labeled_crop(f"R{r_i}_QL", box_for(4, 0.00, 0.46))
-        add_labeled_crop(f"R{r_i}_OC", box_for(5, 0.00, 0.46))
-        add_labeled_crop(f"R{r_i}_DB", box_for(6, 0.00, 0.46))
-        add_labeled_crop(f"R{r_i}_GN", box_for(7, 0.00, 0.46))
-        add_labeled_crop(f"R{r_i}_EP", box_for(8, 0.00, 0.62))
+        slot_specs.extend([
+            (r_i, "NM", box_for(1, 0.00, 0.42)),
+            (r_i, "RN", box_for(2, 0.00, 0.42)),
+            (r_i, "RT", box_for(2, 0.76, 0.98)),
+            (r_i, "AD", box_for(3, 0.00, 0.44)),
+            (r_i, "QL", box_for(4, 0.00, 0.46)),
+            (r_i, "OC", box_for(5, 0.00, 0.46)),
+            (r_i, "DB", box_for(6, 0.00, 0.46)),
+            (r_i, "GN", box_for(7, 0.00, 0.46)),
+            (r_i, "EP", box_for(8, 0.00, 0.62)),
+        ])
 
-    if not strips:
+    if not slot_specs:
         return []
 
-    # Paste onto one composite page image with text markers on the left
-    from PIL import ImageDraw
-    total_h = len(strips) * line_h
+    strip_w = 500
+    slot_h = 54
+    sep_h = 10
+    total_h = len(slot_specs) * (slot_h + sep_h)
+
     composite = Image.new("L", (strip_w, total_h), 255)
     draw = ImageDraw.Draw(composite)
 
-    for idx, (tag, canvas) in enumerate(strips):
-        y_pos = idx * line_h
-        composite.paste(canvas, (0, y_pos))
-        draw.text((6, y_pos + 14), f"{tag}:", fill=0)
+    for idx, (r_i, f_code, box) in enumerate(slot_specs):
+        y_pos = idx * (slot_h + sep_h)
+        crop = pil_img.crop(box)
+        cw, ch = crop.size
+        if cw > 2 and ch > 2:
+            scale = min((strip_w - 24) / cw, (slot_h - 8) / ch)
+            nw, nh = max(1, int(cw * scale)), max(1, int(ch * scale))
+            resized = ImageEnhance.Contrast(crop.resize((nw, nh), Image.Resampling.BILINEAR)).enhance(2.2)
+            composite.paste(resized, (12, y_pos + (slot_h - nh) // 2))
+        # Draw solid black divider bar that Tesseract reads as '=====' or '-----'
+        draw.rectangle([10, y_pos + slot_h + 2, strip_w - 10, y_pos + slot_h + 7], fill=0)
 
-    # Single Tesseract execution for the entire page!
+    # Single Tesseract call per page!
     raw_ocr = pytesseract.image_to_string(composite, lang="eng", config="--psm 6")
 
-    parsed_map = {}
+    # Split blocks at horizontal divider lines (--- / === / ___)
+    blocks = []
+    cur_lines = []
     for line in raw_ocr.split("\n"):
-        m = re.match(r'^(R[0-3]_[A-Z]{2})\s*[:\-\.]?\s*(.*)$', line.strip())
-        if m:
-            parsed_map[m.group(1)] = m.group(2).strip()
+        s = line.strip()
+        if not s:
+            continue
+        if len(s) >= 4 and len(set(s)) <= 2 and any(ch in s for ch in ['-', '=', '_', '~']):
+            blocks.append(" ".join(cur_lines))
+            cur_lines = []
+        else:
+            cur_lines.append(s)
+    if cur_lines:
+        blocks.append(" ".join(cur_lines))
+
+    # Map blocks back to row fields
+    row_data = {0: {}, 1: {}, 2: {}, 3: {}}
+    for idx, (r_i, f_code, _) in enumerate(slot_specs):
+        if idx < len(blocks):
+            row_data[r_i][f_code] = blocks[idx]
 
     records = []
     for r_i in range(4):
         expected_sl = (page_num_1indexed - 2) * 4 + (r_i + 1)
-        nm = parsed_map.get(f"R{r_i}_NM", "")
+        f_map = row_data.get(r_i, {})
+        nm = f_map.get("NM", "")
         if not filter_pure_english_name(nm):
             continue
 
         raw_rec = {
             "Sl.No.": expected_sl,
             "Name of Elector": nm,
-            "Name of Father / Mother / Husband": f"{parsed_map.get(f'R{r_i}_RN', '')}\n{parsed_map.get(f'R{r_i}_RT', '')}",
-            "Address": parsed_map.get(f"R{r_i}_AD", ""),
-            "Qualification": parsed_map.get(f"R{r_i}_QL", ""),
-            "Occupation": parsed_map.get(f"R{r_i}_OC", ""),
-            "Date of Birth": parsed_map.get(f"R{r_i}_DB", ""),
-            "Male / Female / Third Gender": parsed_map.get(f"R{r_i}_GN", ""),
-            "EPIC Number of AC (if any)": parsed_map.get(f"R{r_i}_EP", "")
+            "Name of Father / Mother / Husband": f"{f_map.get('RN', '')}\n{f_map.get('RT', '')}",
+            "Address": f_map.get("AD", ""),
+            "Qualification": f_map.get("QL", ""),
+            "Occupation": f_map.get("OC", ""),
+            "Date of Birth": f_map.get("DB", ""),
+            "Male / Female / Third Gender": f_map.get("GN", ""),
+            "EPIC Number of AC (if any)": f_map.get("EP", "")
         }
         s_rec = sanitize_record(raw_rec, forced_sl=expected_sl)
         if s_rec:
@@ -754,14 +776,13 @@ def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: 
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR (LIGHTNING MULTI-THREADED EXECUTION)
+# MASTER EXTRACTION ORCHESTRATOR
 # ==============================================================================
 def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placeholder):
     t_start = time.time()
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     total_pages = len(doc)
 
-    # Extract Cover Page (Page 1) Summary Metadata
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
     if total_pages > 0:
         p1_text = doc[0].get_text() or ""
@@ -784,7 +805,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
 
     api_keys = get_api_keys()
     records_by_sl = {}
-    engine_used = "Lightning Single-Pass Composite Engine"
+    engine_used = "Lightning Bar-Segmented Engine"
 
     def update_glass_status(msg: str):
         elapsed = time.time() - t_start
@@ -831,13 +852,13 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
                             f"[{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)"
                         )
 
-    # Step B: Lightning Composite OCR Sweep for any remaining pages (2 parallel workers = ~15s total)
+    # Step B: Lightning Composite OCR Sweep for all remaining pages
     missing_page_tasks = []
     for p_idx in target_indices:
         p_num_1 = p_idx + 1
         needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
         if any(sl not in records_by_sl for sl in needed_sls):
-            pix = doc[p_idx].get_pixmap(dpi=165, colorspace=fitz.csGRAY)
+            pix = doc[p_idx].get_pixmap(dpi=175, colorspace=fitz.csGRAY)
             missing_page_tasks.append((pix.tobytes("png"), p_num_1))
 
     doc.close()
@@ -856,7 +877,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
                     if r["Sl.No."] not in records_by_sl:
                         records_by_sl[r["Sl.No."]] = r
                 done_tasks += 1
-                if done_tasks % 5 == 0 or done_tasks == total_tasks:
+                if done_tasks % 4 == 0 or done_tasks == total_tasks:
                     progress_bar.progress(done_tasks / total_tasks)
                     update_glass_status(
                         f"[{engine_used}] Fast Extraction: {len(records_by_sl):,} electors ready ({done_tasks}/{total_tasks} pages)"
@@ -1004,7 +1025,6 @@ if st.session_state.elector_df is not None and not st.session_state.elector_df.e
     else:
         st.warning(f"⚠️ Completed in **{st.session_state.last_time}s** — Extracted {total_electors:,} rows (Sl.No. 1 to {max_sl:,}). Missing Sl.No.: {missing_sl}")
 
-    # Visual Analytics Modulation Expander
     with st.expander("📊 Live Constituency Visual Analytics (Gender & Qualification Breakdown)", expanded=False):
         v_col1, v_col2 = st.columns(2)
         with v_col1:
