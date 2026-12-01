@@ -2,7 +2,7 @@ import streamlit as st
 import fitz  # PyMuPDF
 import cv2
 import pytesseract
-from PIL import Image, ImageEnhance, ImageOps, ImageDraw
+from PIL import Image, ImageEnhance, ImageOps
 import pandas as pd
 import numpy as np
 import re
@@ -197,7 +197,7 @@ def inject_animated_theme():
             transform: translateY(-2px);
         }}
 
-        /* 5. LIGHTNING-SPEED LIVE PROCESSING CARD */
+        /* 5. LIVE PROCESSING CARD */
         .processing-glass-box {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.95) 0%, rgba(255, 240, 248, 0.94) 100%) !important;
             backdrop-filter: blur(14px) !important;
@@ -376,7 +376,7 @@ def get_api_keys() -> list:
     return out
 
 # ==============================================================================
-# EXACT PDF ADDRESS PURIFICATION & ENGLISH SANITIZATION
+# EXACT PDF ADDRESS PURIFICATION & COLUMN SANITIZATION
 # ==============================================================================
 def purify_pdf_address(raw_text: str) -> str:
     """Preserves exact English address as printed in the PDF while removing Telugu script."""
@@ -393,8 +393,9 @@ def purify_pdf_address(raw_text: str) -> str:
         tokens = []
         for tok in line.split():
             tok_clean = re.sub(r'^[\|\[\]\{\}]+|[\|\[\]\{\}]+$', '', tok)
-            if not tok_clean or tok_clean in ['|', ']', '[', '{', '}', '~', '`', '---', '===', '___']:
+            if not tok_clean or tok_clean in ['|', ']', '[', '{', '}', '~', '`']:
                 continue
+            # Reject isolated 2-3 char lowercase OCR gibberish produced from Telugu loops
             if re.fullmatch(r'[a-z]{2,4}', tok_clean) and tok_clean not in [
                 'and', 'of', 'in', 'at', 'to', 'no', 'st', 'rd', 'nd', 'th',
                 'near', 'opp', 'road', 'main', 'post', 'dist', 'ward', 'gp', 'hno', 'bc', 'sc', 'oc', 'vtc'
@@ -480,7 +481,7 @@ def filter_clean_field(raw_text: str) -> str:
     lines = [
         re.sub(r'^[\|\[\]\{\}\/\\]+|[\|\[\]\{\}\/\\]+$', '', l).strip()
         for l in txt.split('\n')
-        if l.strip() and not set(l.strip()) <= {'-', '=', '_', '|', '.'}
+        if l.strip()
     ]
     return re.sub(r'\s+', ' ', " ".join(lines)).strip()
 
@@ -633,7 +634,7 @@ Rules:
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: SINGLE-PASS BAR-SEPARATED COMPOSITE PAGE OCR (ZERO REGEX MISSES!)
+# ENGINE 2: STRICT ISOLATED CELL-BY-CELL PARALLEL OCR (ZERO COLUMN MIXING)
 # ==============================================================================
 def detect_outer_table_box(gray_np: np.ndarray):
     h, w = gray_np.shape
@@ -659,8 +660,19 @@ def detect_outer_table_box(gray_np: np.ndarray):
 
     return x_left, y_top, x_right, y_bot
 
-def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: int) -> list:
-    """Packs all 36 field crops of a page separated by solid black divider bars so Tesseract reads the whole page in 1 fast pass."""
+def ocr_isolated_cell(pil_img: Image.Image, box: tuple) -> str:
+    """Reads a single isolated cell box cleanly so columns never mix."""
+    crop = pil_img.crop(box)
+    # Fast blank-cell skip (if > 99.4% white pixels, skip Tesseract call completely)
+    arr = np.array(crop)
+    if arr.size == 0 or np.mean(arr < 200) < 0.004:
+        return ""
+    padded = ImageOps.expand(crop, border=6, fill=255)
+    enhanced = ImageEnhance.Contrast(padded).enhance(2.2)
+    return pytesseract.image_to_string(enhanced, lang="eng", config="--oem 1 --psm 6").strip()
+
+def extract_single_page_isolated_cells(page_png_bytes: bytes, page_num_1indexed: int) -> list:
+    """Extracts each of the 4 rows cell-by-cell in strict isolation so no column ever bleeds into another."""
     pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
     gray_np = np.array(pil_img)
 
@@ -674,16 +686,17 @@ def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: 
     body_top = y_top + int(0.172 * th)
     row_h = (y_bot - body_top) / 4.0
 
-    # 9 fields per row x 4 rows = 36 slots in exact fixed order
-    slot_specs = []
+    records = []
     for r_i in range(4):
+        expected_sl = (page_num_1indexed - 2) * 4 + (r_i + 1)
+
         ry1 = int(body_top + r_i * row_h) + 4
         ry2 = int(body_top + (r_i + 1) * row_h) - 4
         rh = ry2 - ry1
         if rh <= 10:
             continue
 
-        def box_for(c_idx, y0_f, y1_f):
+        def cell_box(c_idx: int, y0_f: float, y1_f: float) -> tuple:
             return (
                 x_cols[c_idx] + 5,
                 ry1 + int(rh * y0_f),
@@ -691,83 +704,33 @@ def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: 
                 ry1 + int(rh * y1_f)
             )
 
-        slot_specs.extend([
-            (r_i, "NM", box_for(1, 0.00, 0.42)),
-            (r_i, "RN", box_for(2, 0.00, 0.42)),
-            (r_i, "RT", box_for(2, 0.76, 0.98)),
-            (r_i, "AD", box_for(3, 0.00, 0.44)),
-            (r_i, "QL", box_for(4, 0.00, 0.46)),
-            (r_i, "OC", box_for(5, 0.00, 0.46)),
-            (r_i, "DB", box_for(6, 0.00, 0.46)),
-            (r_i, "GN", box_for(7, 0.00, 0.46)),
-            (r_i, "EP", box_for(8, 0.00, 0.62)),
-        ])
-
-    if not slot_specs:
-        return []
-
-    strip_w = 500
-    slot_h = 54
-    sep_h = 10
-    total_h = len(slot_specs) * (slot_h + sep_h)
-
-    composite = Image.new("L", (strip_w, total_h), 255)
-    draw = ImageDraw.Draw(composite)
-
-    for idx, (r_i, f_code, box) in enumerate(slot_specs):
-        y_pos = idx * (slot_h + sep_h)
-        crop = pil_img.crop(box)
-        cw, ch = crop.size
-        if cw > 2 and ch > 2:
-            scale = min((strip_w - 24) / cw, (slot_h - 8) / ch)
-            nw, nh = max(1, int(cw * scale)), max(1, int(ch * scale))
-            resized = ImageEnhance.Contrast(crop.resize((nw, nh), Image.Resampling.BILINEAR)).enhance(2.2)
-            composite.paste(resized, (12, y_pos + (slot_h - nh) // 2))
-        # Draw solid black divider bar that Tesseract reads as '=====' or '-----'
-        draw.rectangle([10, y_pos + slot_h + 2, strip_w - 10, y_pos + slot_h + 7], fill=0)
-
-    # Single Tesseract call per page!
-    raw_ocr = pytesseract.image_to_string(composite, lang="eng", config="--psm 6")
-
-    # Split blocks at horizontal divider lines (--- / === / ___)
-    blocks = []
-    cur_lines = []
-    for line in raw_ocr.split("\n"):
-        s = line.strip()
-        if not s:
+        # 1. Read Name of Elector first; if empty (end of roll), skip row immediately
+        nm_raw = ocr_isolated_cell(pil_img, cell_box(1, 0.00, 0.40))
+        if not filter_pure_english_name(nm_raw):
+            nm_raw = ocr_isolated_cell(pil_img, cell_box(1, 0.00, 0.48))
+        if not filter_pure_english_name(nm_raw):
             continue
-        if len(s) >= 4 and len(set(s)) <= 2 and any(ch in s for ch in ['-', '=', '_', '~']):
-            blocks.append(" ".join(cur_lines))
-            cur_lines = []
-        else:
-            cur_lines.append(s)
-    if cur_lines:
-        blocks.append(" ".join(cur_lines))
 
-    # Map blocks back to row fields
-    row_data = {0: {}, 1: {}, 2: {}, 3: {}}
-    for idx, (r_i, f_code, _) in enumerate(slot_specs):
-        if idx < len(blocks):
-            row_data[r_i][f_code] = blocks[idx]
-
-    records = []
-    for r_i in range(4):
-        expected_sl = (page_num_1indexed - 2) * 4 + (r_i + 1)
-        f_map = row_data.get(r_i, {})
-        nm = f_map.get("NM", "")
-        if not filter_pure_english_name(nm):
-            continue
+        # 2. Read each remaining column in its own strictly isolated box
+        rel_name_raw = ocr_isolated_cell(pil_img, cell_box(2, 0.00, 0.40))
+        rel_tag_raw = ocr_isolated_cell(pil_img, cell_box(2, 0.76, 0.98))
+        addr_raw = ocr_isolated_cell(pil_img, cell_box(3, 0.00, 0.42))
+        qual_raw = ocr_isolated_cell(pil_img, cell_box(4, 0.00, 0.46))
+        occ_raw = ocr_isolated_cell(pil_img, cell_box(5, 0.00, 0.46))
+        dob_raw = ocr_isolated_cell(pil_img, cell_box(6, 0.00, 0.46))
+        gen_raw = ocr_isolated_cell(pil_img, cell_box(7, 0.00, 0.46))
+        epic_raw = ocr_isolated_cell(pil_img, cell_box(8, 0.00, 0.62))
 
         raw_rec = {
             "Sl.No.": expected_sl,
-            "Name of Elector": nm,
-            "Name of Father / Mother / Husband": f"{f_map.get('RN', '')}\n{f_map.get('RT', '')}",
-            "Address": f_map.get("AD", ""),
-            "Qualification": f_map.get("QL", ""),
-            "Occupation": f_map.get("OC", ""),
-            "Date of Birth": f_map.get("DB", ""),
-            "Male / Female / Third Gender": f_map.get("GN", ""),
-            "EPIC Number of AC (if any)": f_map.get("EP", "")
+            "Name of Elector": nm_raw,
+            "Name of Father / Mother / Husband": f"{rel_name_raw}\n{rel_tag_raw}",
+            "Address": addr_raw,
+            "Qualification": qual_raw,
+            "Occupation": occ_raw,
+            "Date of Birth": dob_raw,
+            "Male / Female / Third Gender": gen_raw,
+            "EPIC Number of AC (if any)": epic_raw
         }
         s_rec = sanitize_record(raw_rec, forced_sl=expected_sl)
         if s_rec:
@@ -776,7 +739,7 @@ def extract_single_page_composite_ocr(page_png_bytes: bytes, page_num_1indexed: 
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR
+# MASTER EXTRACTION ORCHESTRATOR (PARALLEL MULTI-WORKER EXECUTION)
 # ==============================================================================
 def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placeholder):
     t_start = time.time()
@@ -805,7 +768,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
 
     api_keys = get_api_keys()
     records_by_sl = {}
-    engine_used = "Lightning Bar-Segmented Engine"
+    engine_used = "Parallel Isolated-Column Engine"
 
     def update_glass_status(msg: str):
         elapsed = time.time() - t_start
@@ -852,13 +815,13 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
                             f"[{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)"
                         )
 
-    # Step B: Lightning Composite OCR Sweep for all remaining pages
+    # Step B: Parallel Isolated Cell-by-Cell Sweep (3 concurrent workers for fast, accurate column extraction)
     missing_page_tasks = []
     for p_idx in target_indices:
         p_num_1 = p_idx + 1
         needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
         if any(sl not in records_by_sl for sl in needed_sls):
-            pix = doc[p_idx].get_pixmap(dpi=175, colorspace=fitz.csGRAY)
+            pix = doc[p_idx].get_pixmap(dpi=165, colorspace=fitz.csGRAY)
             missing_page_tasks.append((pix.tobytes("png"), p_num_1))
 
     doc.close()
@@ -866,9 +829,9 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
     if missing_page_tasks:
         total_tasks = len(missing_page_tasks)
         done_tasks = 0
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             future_map = {
-                pool.submit(extract_single_page_composite_ocr, png_b, p_n): p_n
+                pool.submit(extract_single_page_isolated_cells, png_b, p_n): p_n
                 for (png_b, p_n) in missing_page_tasks
             }
             for fut in as_completed(future_map):
@@ -880,7 +843,7 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
                 if done_tasks % 4 == 0 or done_tasks == total_tasks:
                     progress_bar.progress(done_tasks / total_tasks)
                     update_glass_status(
-                        f"[{engine_used}] Fast Extraction: {len(records_by_sl):,} electors ready ({done_tasks}/{total_tasks} pages)"
+                        f"[{engine_used}] Extracting Exact Columns: {len(records_by_sl):,} electors ready ({done_tasks}/{total_tasks} pages)"
                     )
 
     progress_bar.empty()
@@ -961,7 +924,7 @@ st.markdown("""
 <div class="header-banner">
     <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
     <h2>⚡ Electoral Roll PDF to Clean English Excel Console</h2>
-    <p>Lightning-speed extraction from Page 2 to Last Page into 9 clean English columns (Sl.No. through EPIC Number), with purified PDF addresses, live editing, and Excel (.xlsx) / Compressed (.zip) export.</p>
+    <p>Extracts Page 2 to Last Page into 9 clean English columns (Sl.No. through EPIC Number), with purified PDF addresses, live editing, and Excel (.xlsx) / Compressed (.zip) export.</p>
 </div>
 """, unsafe_allow_html=True)
 
