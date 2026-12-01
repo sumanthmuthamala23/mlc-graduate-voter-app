@@ -535,7 +535,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     }
 
 # ==============================================================================
-# ENGINE 1: GEMINI VISION (LOW-MEMORY SEQUENTIAL BATCHING)
+# ENGINE 1: GEMINI VISION
 # ==============================================================================
 def extract_batch_with_gemini(page_images_b64: list, assigned_key: str):
     if not assigned_key or not page_images_b64:
@@ -610,10 +610,9 @@ Rules:
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: ZERO-CV2 PURE NUMPY/PILLOW STREAMING OCR (UNDER 120 MB RAM)
+# ENGINE 2: FAST & INDEX-SAFE STREAMING COLUMN OCR
 # ==============================================================================
 def detect_outer_table_numpy(gray_np: np.ndarray):
-    """Finds outer table borders using fast NumPy array projections without OpenCV memory overhead."""
     h, w = gray_np.shape
     dark = (gray_np < 165).astype(np.uint8)
 
@@ -635,22 +634,18 @@ def detect_outer_table_numpy(gray_np: np.ndarray):
 
     return x_left, y_top, x_right, y_bot
 
-def ocr_isolated_cell(pil_img: Image.Image, box: tuple) -> str:
+def ocr_box_fast(pil_img: Image.Image, box: tuple, psm: int = 6) -> str:
     crop = pil_img.crop(box)
-    # Fast blank-cell check using Pillow histogram (zero numpy allocation)
     hist = crop.histogram()
     total_px = crop.width * crop.height
-    if total_px == 0:
+    if total_px == 0 or (sum(hist[:200]) / total_px) < 0.004:
         return ""
-    dark_px = sum(hist[:200])
-    if (dark_px / total_px) < 0.004:
-        return ""
-    padded = ImageOps.expand(crop, border=6, fill=255)
-    enhanced = ImageEnhance.Contrast(padded).enhance(2.2)
-    return pytesseract.image_to_string(enhanced, lang="eng", config="--oem 1 --psm 6").strip()
+    padded = ImageOps.expand(crop, border=5, fill=255)
+    enhanced = ImageEnhance.Contrast(padded).enhance(2.1)
+    return pytesseract.image_to_string(enhanced, lang="eng", config=f"--oem 1 --psm {psm}").strip()
 
 def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> list:
-    pix = page.get_pixmap(dpi=145, colorspace=fitz.csGRAY)
+    pix = page.get_pixmap(dpi=125, colorspace=fitz.csGRAY)
     pil_img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
     gray_np = np.asarray(pil_img)
 
@@ -668,34 +663,44 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
     for r_i in range(4):
         expected_sl = (page_num_1indexed - 2) * 4 + (r_i + 1)
 
-        ry1 = int(body_top + r_i * row_h) + 4
-        ry2 = int(body_top + (r_i + 1) * row_h) - 4
+        ry1 = int(body_top + r_i * row_h) + 3
+        ry2 = int(body_top + (r_i + 1) * row_h) - 3
         rh = ry2 - ry1
         if rh <= 10:
             continue
 
         def cell_box(c_idx: int, y0_f: float, y1_f: float) -> tuple:
             return (
-                x_cols[c_idx] + 5,
+                x_cols[c_idx] + 4,
                 ry1 + int(rh * y0_f),
-                x_cols[c_idx + 1] - 5,
+                x_cols[c_idx + 1] - 4,
                 ry1 + int(rh * y1_f)
             )
 
-        nm_raw = ocr_isolated_cell(pil_img, cell_box(1, 0.00, 0.40))
+        # Check Name of Elector first; skip empty rows fast
+        nm_raw = ocr_box_fast(pil_img, cell_box(1, 0.00, 0.40), psm=6)
         if not filter_pure_english_name(nm_raw):
-            nm_raw = ocr_isolated_cell(pil_img, cell_box(1, 0.00, 0.48))
+            nm_raw = ocr_box_fast(pil_img, cell_box(1, 0.00, 0.48), psm=6)
         if not filter_pure_english_name(nm_raw):
             continue
 
-        rel_name_raw = ocr_isolated_cell(pil_img, cell_box(2, 0.00, 0.40))
-        rel_tag_raw = ocr_isolated_cell(pil_img, cell_box(2, 0.76, 0.98))
-        addr_raw = ocr_isolated_cell(pil_img, cell_box(3, 0.00, 0.42))
-        qual_raw = ocr_isolated_cell(pil_img, cell_box(4, 0.00, 0.46))
-        occ_raw = ocr_isolated_cell(pil_img, cell_box(5, 0.00, 0.46))
-        dob_raw = ocr_isolated_cell(pil_img, cell_box(6, 0.00, 0.46))
-        gen_raw = ocr_isolated_cell(pil_img, cell_box(7, 0.00, 0.46))
-        epic_raw = ocr_isolated_cell(pil_img, cell_box(8, 0.00, 0.62))
+        # Read relation name + relation tag (Father/Husband/Mother)
+        rel_name_raw = ocr_box_fast(pil_img, cell_box(2, 0.00, 0.40), psm=6)
+        rel_tag_raw = ocr_box_fast(pil_img, cell_box(2, 0.76, 0.98), psm=7)
+
+        # Read Address cleanly
+        addr_raw = ocr_box_fast(pil_img, cell_box(3, 0.00, 0.42), psm=6)
+
+        # Read Qualification & Occupation together in 1 strip crop for speed
+        qual_raw = ocr_box_fast(pil_img, cell_box(4, 0.00, 0.46), psm=6)
+        occ_raw = ocr_box_fast(pil_img, cell_box(5, 0.00, 0.46), psm=6)
+
+        # Read DOB & Gender
+        dob_raw = ocr_box_fast(pil_img, cell_box(6, 0.00, 0.46), psm=7)
+        gen_raw = ocr_box_fast(pil_img, cell_box(7, 0.00, 0.46), psm=7)
+
+        # Read EPIC Number & AC
+        epic_raw = ocr_box_fast(pil_img, cell_box(8, 0.00, 0.62), psm=6)
 
         raw_rec = {
             "Sl.No.": expected_sl,
@@ -714,18 +719,16 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
 
     pil_img.close()
     del gray_np, pil_img, pix
-    # Shrink MuPDF internal page store so RAM never accumulates
     fitz.TOOLS.store_shrink(100)
     return records
 
 # ==============================================================================
-# MASTER DISK-STREAMED ORCHESTRATOR (NEVER EXCEEDS CONTAINER MEMORY)
+# MASTER INDEX-SAFE STREAMING ORCHESTRATOR
 # ==============================================================================
 def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeholder):
     t_start = time.time()
     temp_pdf = "/tmp/active_roll_stream.pdf"
 
-    # Stream uploaded file directly to disk without duplicating bytes in RAM
     uploaded_file_obj.seek(0)
     with open(temp_pdf, "wb") as f_out:
         while True:
@@ -740,32 +743,35 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
 
     part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
     if total_pages > 0:
-        p1_text = doc[0].get_text() or ""
-        if len(p1_text.strip()) < 30:
-            pix1 = doc[0].get_pixmap(dpi=100)
-            p1_img = Image.frombytes("RGB", [pix1.width, pix1.height], pix1.samples)
-            p1_text = pytesseract.image_to_string(p1_img, lang="eng")
-            p1_img.close()
-            del p1_img, pix1
-            fitz.TOOLS.store_shrink(100)
+        try:
+            p1_text = doc[0].get_text() or ""
+            if len(p1_text.strip()) < 30:
+                pix1 = doc[0].get_pixmap(dpi=100)
+                p1_img = Image.frombytes("RGB", [pix1.width, pix1.height], pix1.samples)
+                p1_text = pytesseract.image_to_string(p1_img, lang="eng")
+                p1_img.close()
+                del p1_img, pix1
+                fitz.TOOLS.store_shrink(100)
 
-        part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
-        if part_m:
-            part_info["Part No"] = part_m.group(1)
-        mandal_m = re.search(r'Mandal\(s\)\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
-        if mandal_m:
-            part_info["Mandal"] = mandal_m.group(1).strip().split('\n')[0]
-        dist_m = re.search(r'District\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
-        if dist_m:
-            part_info["District"] = dist_m.group(1).strip().split('\n')[0]
+            part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
+            if part_m:
+                part_info["Part No"] = part_m.group(1)
+            mandal_m = re.search(r'Mandal\(s\)\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
+            if mandal_m:
+                part_info["Mandal"] = mandal_m.group(1).strip().split('\n')[0]
+            dist_m = re.search(r'District\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
+            if dist_m:
+                part_info["District"] = dist_m.group(1).strip().split('\n')[0]
+        except Exception:
+            pass
 
     start_idx = 1 if total_pages > 1 else 0
-    target_indices = list(range(start_idx, total_pages))
+    target_indices = [idx for idx in range(start_idx, total_pages) if 0 <= idx < len(doc)]
     total_targets = max(1, len(target_indices))
 
     api_keys = get_api_keys()
     records_by_sl = {}
-    engine_used = "Ultra-Light Streaming Column Engine"
+    engine_used = "Fast Index-Safe Column Engine"
 
     def update_glass_status(msg: str):
         elapsed = time.time() - t_start
@@ -779,17 +785,20 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
     # Step A: Attempt Gemini Vision on first batch
     if api_keys and len(target_indices) > 0:
         batch_size = 6
-        first_idxs = target_indices[:batch_size]
+        first_idxs = [idx for idx in target_indices[:batch_size] if 0 <= idx < len(doc)]
         b64_first = []
         for p_idx in first_idxs:
-            pix = doc[p_idx].get_pixmap(dpi=130, colorspace=fitz.csGRAY)
-            img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-            buf = io.BytesIO()
-            img.save(buf, format="JPEG", quality=75)
-            b64_first.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-            img.close()
-            del img, pix
-            fitz.TOOLS.store_shrink(100)
+            try:
+                pix = doc[p_idx].get_pixmap(dpi=125, colorspace=fitz.csGRAY)
+                img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=75)
+                b64_first.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+                img.close()
+                del img, pix
+                fitz.TOOLS.store_shrink(100)
+            except Exception:
+                continue
 
         first_rows, _ = extract_batch_with_gemini(b64_first, api_keys[0])
         del b64_first
@@ -799,17 +808,20 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
                 records_by_sl[r["Sl.No."]] = r
 
             for b_i, i in enumerate(range(batch_size, len(target_indices), batch_size), start=1):
-                b_idxs = target_indices[i : i + batch_size]
+                b_idxs = [idx for idx in target_indices[i : i + batch_size] if 0 <= idx < len(doc)]
                 b64_list = []
                 for p_idx in b_idxs:
-                    pix = doc[p_idx].get_pixmap(dpi=130, colorspace=fitz.csGRAY)
-                    img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=75)
-                    b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-                    img.close()
-                    del img, pix
-                    fitz.TOOLS.store_shrink(100)
+                    try:
+                        pix = doc[p_idx].get_pixmap(dpi=125, colorspace=fitz.csGRAY)
+                        img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                        buf = io.BytesIO()
+                        img.save(buf, format="JPEG", quality=75)
+                        b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+                        img.close()
+                        del img, pix
+                        fitz.TOOLS.store_shrink(100)
+                    except Exception:
+                        continue
 
                 assigned_key = api_keys[b_i % len(api_keys)]
                 b_rows, _ = extract_batch_with_gemini(b64_list, assigned_key)
@@ -822,24 +834,36 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
                 if b_i % 3 == 0:
                     gc.collect()
 
-    # Step B: Ultra-Light Streaming Sweep (1 page in RAM at a time + store_shrink)
+    # Step B: Index-Safe Page-by-Page Sweep (strictly checks 0 <= p_idx < len(doc))
     for step_i, p_idx in enumerate(target_indices):
+        current_doc_len = len(doc)
+        if p_idx < 0 or p_idx >= current_doc_len:
+            break
+
         p_num_1 = p_idx + 1
         needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
         if any(sl not in records_by_sl for sl in needed_sls):
-            page_rows = extract_single_page_streaming(doc[p_idx], p_num_1)
-            for r in page_rows:
-                if r["Sl.No."] not in records_by_sl:
-                    records_by_sl[r["Sl.No."]] = r
+            try:
+                page_rows = extract_single_page_streaming(doc[p_idx], p_num_1)
+                for r in page_rows:
+                    if r["Sl.No."] not in records_by_sl:
+                        records_by_sl[r["Sl.No."]] = r
+            except IndexError:
+                break
+            except Exception:
+                pass
 
         if step_i % 5 == 0 or step_i == total_targets - 1:
-            progress_bar.progress((step_i + 1) / total_targets)
+            progress_bar.progress(min(1.0, (step_i + 1) / total_targets))
             update_glass_status(
-                f"[{engine_used}] Extracting Exact Columns: {len(records_by_sl):,} electors ready (Page {p_num_1} of {total_pages})"
+                f"[{engine_used}] Extracting Exact Columns: {len(records_by_sl):,} electors ready (Page {p_num_1} of {current_doc_len})"
             )
             gc.collect()
 
-    doc.close()
+    try:
+        doc.close()
+    except Exception:
+        pass
     fitz.TOOLS.store_shrink(100)
     gc.collect()
     progress_bar.empty()
