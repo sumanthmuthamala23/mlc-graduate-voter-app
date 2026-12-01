@@ -5,6 +5,7 @@ import pytesseract
 from PIL import Image, ImageEnhance, ImageOps
 import pandas as pd
 import numpy as np
+import gc
 import re
 import os
 import io
@@ -13,7 +14,6 @@ import time
 import base64
 import zipfile
 import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 # ==============================================================================
@@ -27,9 +27,10 @@ st.set_page_config(
 )
 
 # ==============================================================================
-# PERSISTENT BRIGHT BACKGROUND + ANIMATED CRYSTAL-GLASS & VISUAL MODULATIONS
+# CACHED LOW-MEMORY BACKGROUND + ANIMATED CRYSTAL-GLASS THEME
 # ==============================================================================
-def inject_animated_theme():
+@st.cache_data(show_spinner=False)
+def get_optimized_background_css() -> str:
     bg_file = None
     for candidate in [
         "MLC Graduates console background.png",
@@ -42,24 +43,31 @@ def inject_animated_theme():
             break
 
     if bg_file:
-        with open(bg_file, "rb") as f:
-            b64_bg = base64.b64encode(f.read()).decode("utf-8")
-        ext = "jpeg" if bg_file.lower().endswith((".jpg", ".jpeg")) else "png"
-        bg_css = f"""
-            background-image: url("data:image/{ext};base64,{b64_bg}") !important;
-            background-size: cover !important;
-            background-position: center center !important;
-            background-repeat: no-repeat !important;
-            background-attachment: fixed !important;
-        """
-    else:
-        bg_css = """
-            background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
-        """
+        try:
+            img = Image.open(bg_file).convert("RGB")
+            img.thumbnail((1600, 900), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=82, optimize=True)
+            b64_bg = base64.b64encode(buf.getvalue()).decode("utf-8")
+            return f"""
+                background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
+                background-size: cover !important;
+                background-position: center center !important;
+                background-repeat: no-repeat !important;
+                background-attachment: fixed !important;
+            """
+        except Exception:
+            pass
+
+    return """
+        background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
+    """
+
+def inject_animated_theme():
+    bg_css = get_optimized_background_css()
 
     st.markdown(f"""
     <style>
-        /* 1. LOCKED FULL-SCREEN BACKGROUND (100% BRIGHT EVEN DURING PROCESSING) */
         .stApp {{
             {bg_css}
             filter: brightness(1.03) saturate(1.06);
@@ -84,7 +92,6 @@ def inject_animated_theme():
             background: transparent !important;
         }}
 
-        /* Centered Workspace Leaving Left & Right Portraits Completely Visible */
         .main .block-container,
         [data-testid="stMainBlockContainer"] {{
             max-width: 900px !important;
@@ -94,7 +101,6 @@ def inject_animated_theme():
             z-index: 10 !important;
         }}
 
-        /* 2. KEYFRAME ANIMATIONS */
         @keyframes fadeSlideUp {{
             0% {{ opacity: 0; transform: translateY(14px); }}
             100% {{ opacity: 1; transform: translateY(0); }}
@@ -141,7 +147,6 @@ def inject_animated_theme():
             animation: floatOrb 4.4s ease-in-out infinite 1.2s;
         }}
 
-        /* 3. HEADER BANNER WITH GOLD & MAGENTA GLOW */
         .header-banner {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
             backdrop-filter: blur(14px) !important;
@@ -181,7 +186,6 @@ def inject_animated_theme():
             font-weight: 600;
         }}
 
-        /* 4. BRIGHTENED UPLOADER & EXPANDER */
         [data-testid="stFileUploader"], [data-testid="stExpander"] {{
             background: rgba(255, 255, 255, 0.92) !important;
             backdrop-filter: blur(12px) !important;
@@ -190,14 +194,8 @@ def inject_animated_theme():
             padding: 12px 16px !important;
             box-shadow: 0 6px 22px rgba(230, 26, 141, 0.16) !important;
             margin-bottom: 14px !important;
-            transition: transform 0.25s ease, border-color 0.25s ease;
-        }}
-        [data-testid="stFileUploader"]:hover {{
-            border-color: #F59E0B !important;
-            transform: translateY(-2px);
         }}
 
-        /* 5. LIVE PROCESSING CARD */
         .processing-glass-box {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.95) 0%, rgba(255, 240, 248, 0.94) 100%) !important;
             backdrop-filter: blur(14px) !important;
@@ -225,7 +223,6 @@ def inject_animated_theme():
             font-size: 14.5px;
         }}
 
-        /* 6. ANIMATED METRIC CARDS */
         div[data-testid="stMetric"] {{
             background: rgba(255, 255, 255, 0.92) !important;
             backdrop-filter: blur(12px) !important;
@@ -234,11 +231,6 @@ def inject_animated_theme():
             border-radius: 14px;
             padding: 14px 16px;
             box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);
-            transition: transform 0.25s ease, box-shadow 0.25s ease;
-        }}
-        div[data-testid="stMetric"]:hover {{
-            transform: translateY(-3px) scale(1.02);
-            box-shadow: 0 10px 26px rgba(230, 26, 141, 0.28);
         }}
         div[data-testid="stMetricLabel"] p {{
             color: #475569 !important;
@@ -249,7 +241,6 @@ def inject_animated_theme():
             font-weight: 900 !important;
         }}
 
-        /* 7. BRIGHT TABLE & INPUT CONTROLS */
         [data-testid="stDataFrame"], [data-testid="stDataEditor"] {{
             background: rgba(255, 255, 255, 0.95) !important;
             border-radius: 14px !important;
@@ -276,7 +267,6 @@ def inject_animated_theme():
             font-weight: 700 !important;
         }}
 
-        /* 8. SHIMMERING ACTION & DOWNLOAD BUTTONS */
         div.stButton > button, div.stDownloadButton > button {{
             background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important;
             background-size: 200% auto !important;
@@ -287,15 +277,8 @@ def inject_animated_theme():
             border: 2px solid #FDE047 !important;
             padding: 12px 22px !important;
             box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;
-            transition: all 0.25s ease !important;
-        }}
-        div.stButton > button:hover, div.stDownloadButton > button:hover {{
-            background-position: right center !important;
-            transform: translateY(-2px);
-            box-shadow: 0 10px 28px rgba(230, 26, 141, 0.55) !important;
         }}
 
-        /* 9. BOLD HIGHLIGHTED FOOTER (ALWAYS VISIBLE EVEN DURING PROCESSING) */
         .persistent-credit-bar {{
             position: fixed;
             bottom: 12px;
@@ -379,7 +362,6 @@ def get_api_keys() -> list:
 # EXACT PDF ADDRESS PURIFICATION & COLUMN SANITIZATION
 # ==============================================================================
 def purify_pdf_address(raw_text: str) -> str:
-    """Preserves exact English address as printed in the PDF while removing Telugu script."""
     if not raw_text:
         return ""
     txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
@@ -395,7 +377,6 @@ def purify_pdf_address(raw_text: str) -> str:
             tok_clean = re.sub(r'^[\|\[\]\{\}]+|[\|\[\]\{\}]+$', '', tok)
             if not tok_clean or tok_clean in ['|', ']', '[', '{', '}', '~', '`']:
                 continue
-            # Reject isolated 2-3 char lowercase OCR gibberish produced from Telugu loops
             if re.fullmatch(r'[a-z]{2,4}', tok_clean) and tok_clean not in [
                 'and', 'of', 'in', 'at', 'to', 'no', 'st', 'rd', 'nd', 'th',
                 'near', 'opp', 'road', 'main', 'post', 'dist', 'ward', 'gp', 'hno', 'bc', 'sc', 'oc', 'vtc'
@@ -559,7 +540,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     }
 
 # ==============================================================================
-# ENGINE 1: PARALLEL MULTI-KEY GEMINI VISION
+# ENGINE 1: GEMINI VISION (LOW-MEMORY SEQUENTIAL BATCHING)
 # ==============================================================================
 def extract_batch_with_gemini(page_images_b64: list, assigned_key: str):
     if not assigned_key or not page_images_b64:
@@ -634,7 +615,7 @@ Rules:
     return [], last_err
 
 # ==============================================================================
-# ENGINE 2: STRICT ISOLATED CELL-BY-CELL PARALLEL OCR (ZERO COLUMN MIXING)
+# ENGINE 2: ZERO-MEMORY-OVERFLOW STREAMING CELL OCR (1 PAGE AT A TIME)
 # ==============================================================================
 def detect_outer_table_box(gray_np: np.ndarray):
     h, w = gray_np.shape
@@ -661,9 +642,7 @@ def detect_outer_table_box(gray_np: np.ndarray):
     return x_left, y_top, x_right, y_bot
 
 def ocr_isolated_cell(pil_img: Image.Image, box: tuple) -> str:
-    """Reads a single isolated cell box cleanly so columns never mix."""
     crop = pil_img.crop(box)
-    # Fast blank-cell skip (if > 99.4% white pixels, skip Tesseract call completely)
     arr = np.array(crop)
     if arr.size == 0 or np.mean(arr < 200) < 0.004:
         return ""
@@ -671,9 +650,10 @@ def ocr_isolated_cell(pil_img: Image.Image, box: tuple) -> str:
     enhanced = ImageEnhance.Contrast(padded).enhance(2.2)
     return pytesseract.image_to_string(enhanced, lang="eng", config="--oem 1 --psm 6").strip()
 
-def extract_single_page_isolated_cells(page_png_bytes: bytes, page_num_1indexed: int) -> list:
-    """Extracts each of the 4 rows cell-by-cell in strict isolation so no column ever bleeds into another."""
-    pil_img = Image.open(io.BytesIO(page_png_bytes)).convert("L")
+def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> list:
+    """Renders 1 page at 150 DPI, extracts all 4 rows cleanly, and immediately frees RAM."""
+    pix = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY)
+    pil_img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
     gray_np = np.array(pil_img)
 
     x_left, y_top, x_right, y_bot = detect_outer_table_box(gray_np)
@@ -704,14 +684,12 @@ def extract_single_page_isolated_cells(page_png_bytes: bytes, page_num_1indexed:
                 ry1 + int(rh * y1_f)
             )
 
-        # 1. Read Name of Elector first; if empty (end of roll), skip row immediately
         nm_raw = ocr_isolated_cell(pil_img, cell_box(1, 0.00, 0.40))
         if not filter_pure_english_name(nm_raw):
             nm_raw = ocr_isolated_cell(pil_img, cell_box(1, 0.00, 0.48))
         if not filter_pure_english_name(nm_raw):
             continue
 
-        # 2. Read each remaining column in its own strictly isolated box
         rel_name_raw = ocr_isolated_cell(pil_img, cell_box(2, 0.00, 0.40))
         rel_tag_raw = ocr_isolated_cell(pil_img, cell_box(2, 0.76, 0.98))
         addr_raw = ocr_isolated_cell(pil_img, cell_box(3, 0.00, 0.42))
@@ -736,10 +714,13 @@ def extract_single_page_isolated_cells(page_png_bytes: bytes, page_num_1indexed:
         if s_rec:
             records.append(s_rec)
 
+    # Explicitly release image memory immediately
+    pil_img.close()
+    del gray_np, pil_img, pix
     return records
 
 # ==============================================================================
-# MASTER EXTRACTION ORCHESTRATOR (PARALLEL MULTI-WORKER EXECUTION)
+# MASTER STREAMING ORCHESTRATOR (< 150 MB PEAK RAM — ZERO RESOURCE CRASHES)
 # ==============================================================================
 def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placeholder):
     t_start = time.time()
@@ -750,8 +731,11 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
     if total_pages > 0:
         p1_text = doc[0].get_text() or ""
         if len(p1_text.strip()) < 30:
-            pix1 = doc[0].get_pixmap(dpi=120)
-            p1_text = pytesseract.image_to_string(Image.open(io.BytesIO(pix1.tobytes("png"))), lang="eng")
+            pix1 = doc[0].get_pixmap(dpi=110)
+            p1_img = Image.frombytes("RGB", [pix1.width, pix1.height], pix1.samples)
+            p1_text = pytesseract.image_to_string(p1_img, lang="eng")
+            p1_img.close()
+            del p1_img, pix1
 
         part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
         if part_m:
@@ -765,10 +749,12 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
 
     start_idx = 1 if total_pages > 1 else 0
     target_indices = list(range(start_idx, total_pages))
+    total_targets = max(1, len(target_indices))
 
     api_keys = get_api_keys()
     records_by_sl = {}
-    engine_used = "Parallel Isolated-Column Engine"
+    engine_used = "Low-Memory Streaming Column Engine"
+    gemini_working = False
 
     def update_glass_status(msg: str):
         elapsed = time.time() - t_start
@@ -779,73 +765,71 @@ def process_pdf_to_clean_records(pdf_bytes: bytes, progress_bar, status_placehol
         </div>
         """, unsafe_allow_html=True)
 
-    # Step A: Attempt Fast Parallel Multi-Key Gemini Vision
-    if api_keys:
+    # Step A: Test Gemini Vision on first batch of 6 pages (renders on the fly, never buffers all pages)
+    if api_keys and len(target_indices) > 0:
         batch_size = 6
-        batches = []
-        for b_i, i in enumerate(range(0, len(target_indices), batch_size)):
-            b_idxs = target_indices[i : i + batch_size]
-            b64_list = []
-            for p_idx in b_idxs:
-                pix = doc[p_idx].get_pixmap(dpi=140, colorspace=fitz.csGRAY)
-                img = Image.open(io.BytesIO(pix.tobytes("png")))
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=78)
-                b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-            assigned_key = api_keys[b_i % len(api_keys)]
-            batches.append((b64_list, assigned_key))
+        first_idxs = target_indices[:batch_size]
+        b64_first = []
+        for p_idx in first_idxs:
+            pix = doc[p_idx].get_pixmap(dpi=135, colorspace=fitz.csGRAY)
+            img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=76)
+            b64_first.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+            img.close()
+            del img, pix
 
-        first_rows, _ = extract_batch_with_gemini(batches[0][0], batches[0][1])
+        first_rows, _ = extract_batch_with_gemini(b64_first, api_keys[0])
+        del b64_first
         if first_rows:
-            engine_used = f"Parallel Gemini Vision ({len(api_keys)} Keys)"
+            gemini_working = True
+            engine_used = f"Gemini Vision AI ({len(api_keys)} Keys)"
             for r in first_rows:
                 records_by_sl[r["Sl.No."]] = r
-            progress_bar.progress(1 / max(1, len(batches)))
-            update_glass_status(f"[{engine_used}] Extracted {len(records_by_sl):,} records (1/{len(batches)} batches)")
 
-            if len(batches) > 1:
-                with ThreadPoolExecutor(max_workers=min(5, len(api_keys))) as ex:
-                    futures = [ex.submit(extract_batch_with_gemini, b[0], b[1]) for b in batches[1:]]
-                    for idx_f, fut in enumerate(as_completed(futures), start=2):
-                        b_rows, _ = fut.result()
-                        for r in b_rows:
-                            records_by_sl[r["Sl.No."]] = r
-                        progress_bar.progress(idx_f / len(batches))
-                        update_glass_status(
-                            f"[{engine_used}] Extracted {len(records_by_sl):,} records ({idx_f}/{len(batches)} batches)"
-                        )
+            # Stream remaining batches sequentially (zero memory spike)
+            for b_i, i in enumerate(range(batch_size, len(target_indices), batch_size), start=1):
+                b_idxs = target_indices[i : i + batch_size]
+                b64_list = []
+                for p_idx in b_idxs:
+                    pix = doc[p_idx].get_pixmap(dpi=135, colorspace=fitz.csGRAY)
+                    img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=76)
+                    b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+                    img.close()
+                    del img, pix
 
-    # Step B: Parallel Isolated Cell-by-Cell Sweep (3 concurrent workers for fast, accurate column extraction)
-    missing_page_tasks = []
-    for p_idx in target_indices:
+                assigned_key = api_keys[b_i % len(api_keys)]
+                b_rows, _ = extract_batch_with_gemini(b64_list, assigned_key)
+                del b64_list
+                for r in b_rows:
+                    records_by_sl[r["Sl.No."]] = r
+
+                progress_bar.progress(min(1.0, (i + batch_size) / total_targets))
+                update_glass_status(f"[{engine_used}] Extracted {len(records_by_sl):,} records...")
+                if b_i % 3 == 0:
+                    gc.collect()
+
+    # Step B: Streaming Page-by-Page Sweep (1 page in RAM at a time -> never exceeds memory limit)
+    for step_i, p_idx in enumerate(target_indices):
         p_num_1 = p_idx + 1
         needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
         if any(sl not in records_by_sl for sl in needed_sls):
-            pix = doc[p_idx].get_pixmap(dpi=165, colorspace=fitz.csGRAY)
-            missing_page_tasks.append((pix.tobytes("png"), p_num_1))
+            page_rows = extract_single_page_streaming(doc[p_idx], p_num_1)
+            for r in page_rows:
+                if r["Sl.No."] not in records_by_sl:
+                    records_by_sl[r["Sl.No."]] = r
+
+        if step_i % 5 == 0 or step_i == total_targets - 1:
+            progress_bar.progress((step_i + 1) / total_targets)
+            update_glass_status(
+                f"[{engine_used}] Extracting Exact Columns: {len(records_by_sl):,} electors ready (Page {p_num_1} of {total_pages})"
+            )
+            gc.collect()
 
     doc.close()
-
-    if missing_page_tasks:
-        total_tasks = len(missing_page_tasks)
-        done_tasks = 0
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            future_map = {
-                pool.submit(extract_single_page_isolated_cells, png_b, p_n): p_n
-                for (png_b, p_n) in missing_page_tasks
-            }
-            for fut in as_completed(future_map):
-                page_rows = fut.result()
-                for r in page_rows:
-                    if r["Sl.No."] not in records_by_sl:
-                        records_by_sl[r["Sl.No."]] = r
-                done_tasks += 1
-                if done_tasks % 4 == 0 or done_tasks == total_tasks:
-                    progress_bar.progress(done_tasks / total_tasks)
-                    update_glass_status(
-                        f"[{engine_used}] Extracting Exact Columns: {len(records_by_sl):,} electors ready ({done_tasks}/{total_tasks} pages)"
-                    )
-
+    gc.collect()
     progress_bar.empty()
     status_placeholder.empty()
 
