@@ -4,6 +4,8 @@ import pytesseract
 from PIL import Image, ImageEnhance, ImageOps
 import pandas as pd
 import numpy as np
+import sqlite3
+import difflib
 import gc
 import re
 import os
@@ -24,6 +26,362 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed"
 )
+
+DB_PATH = "/tmp/electoral_roll_checkpoint.db"
+TEMP_PDF_PATH = "/tmp/active_roll_stream.pdf"
+
+TARGET_COLUMNS = [
+    "Sl.No.",
+    "Name of Elector",
+    "Name of Father / Mother / Husband",
+    "Village / Hamlet",
+    "Address",
+    "Qualification",
+    "Occupation",
+    "Date of Birth",
+    "Male / Female / Third Gender",
+    "EPIC Number of AC (if any)"
+]
+
+# ==============================================================================
+# TELANGANA JURISDICTION & VILLAGEINFO.IN DYNAMIC LOOKUP + SPELLING NORMALIZER
+# ==============================================================================
+MLC_DISTRICTS_AND_MANDALS = {
+    "khammam": [
+        "bonakal", "chinthakani", "enkoor", "kalluru", "kamepalli", "khammam",
+        "khammam rural", "khammam urban", "konijerla", "kusumanchi", "madhira",
+        "mudigonda", "nelakondapalli", "penuballi", "raghunadhapalem", "raghunathapalem",
+        "sathupalli", "singareni", "thallada", "tirumalayapalem", "vemsoor", "wyra", "yerrupalem"
+    ],
+    "bhadradri kothagudem": [
+        "allapalli", "annapureddypalli", "aswapuram", "aswaraopeta", "bhadrachalam",
+        "burgampahad", "chandrugonda", "cherla", "chunchupalli", "dammapeta", "dummugudem",
+        "gundala", "julurpad", "karakagudem", "kothagudem", "laxmidevipalli", "manuguru",
+        "mulakalapalli", "palvancha", "pinapaka", "sujathanagar", "tekulapalli", "yellandu"
+    ],
+    "hanumakonda": [
+        "bheemadevarpalli", "bheemaram", "damera", "dharmasagar", "elkathurthy",
+        "hanumakonda", "hasanparthy", "inavolu", "kamalapur", "kazipet", "nadikuda",
+        "parkal", "shayampet", "velair"
+    ],
+    "warangal": [
+        "atmakur", "chennaraopet", "duggondi", "geesugonda", "khanapur", "khila warangal",
+        "narsampet", "nekkonda", "parvathagiri", "rayaparthy", "sangem", "warangal", "wardhannapet"
+    ],
+    "mahabubabad": [
+        "bayyaram", "chinna gudur", "danthalapalle", "dornakal", "gangaram", "garla",
+        "gudur", "inugurthy", "kesamudram", "kothaguda", "kuravi", "mahabubabad",
+        "maripeda", "narsimhulapet", "nellikudur", "seerole"
+    ],
+    "jangaon": [
+        "bachannapet", "chilpur", "devaruppula", "jangaon", "kod指定", "kodakandla",
+        "lingalaghanpur", "narmetta", "palakurthi", "raghunathpally", "station ghanpur",
+        "tharigoppula", "zaffergadh"
+    ],
+    "jayashankar bhupalpally": [
+        "bhupalpally", "chityal", "ghanpur", "kataram", "mahadevpur", "malhar rao",
+        "mogullapally", "mutharam", "palimela", "regonda", "tekumatla"
+    ],
+    "mulugu": [
+        "eturnagaram", "govindaraopet", "kannaigudem", "mangapet", "mulugu",
+        "tadvai", "venkatapur", "venkatapuram", "wazeed"
+    ],
+    "nalgonda": [
+        "adavidevulapally", "anumula", "chandampet", "chandur", "chityal", "damaracherla",
+        "devarakonda", "gundlapally", "gurrampode", "haliya", "kanagal", "kattangur",
+        "kethepally", "kondamallepally", "madugulapally", "marriguda", "miryalaguda",
+        "munugode", "nakrekal", "nalgonda", "nampally", "narketpally", "neredugommu",
+        "nidamanoor", "pedda adiserlapally", "peddavoora", "saligouraram", "thipparthy",
+        "thripuraram", "vemulapally"
+    ],
+    "suryapet": [
+        "ananthagiri", "arvapally", "atmakur", "chilkur", "chivvemla", "garidepally",
+        "huzurnagar", "jajireddygudem", "kodad", "maddirala", "mattampally", "mellachervu",
+        "mothey", "munagala", "nadigudem", "nagaram", "nereducharla", "noothankal",
+        "palakeedu", "penpahad", "suryapet", "thirumalagiri", "thungathurthi"
+    ],
+    "yadadri bhuvanagiri": [
+        "addagudur", "alair", "atmakur", "bhongir", "bhoodan pochampally", "bibinagar",
+        "choutuppal", "gundala", "motakondur", "mothkur", "narayanpur", "rajapet",
+        "ramannapet", "turkapally", "valigonda", "yadagirigutta"
+    ]
+}
+
+ALL_KNOWN_MANDALS_AND_DISTRICTS = set(MLC_DISTRICTS_AND_MANDALS.keys())
+for _m_list in MLC_DISTRICTS_AND_MANDALS.values():
+    ALL_KNOWN_MANDALS_AND_DISTRICTS.update(_m_list)
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_official_villages_from_villageinfo(district_name: str, mandal_name: str) -> list:
+    """Fetches official revenue village names for the detected District & Mandal from villageinfo.in."""
+    if not district_name or not mandal_name or district_name == "N/A" or mandal_name == "N/A":
+        return []
+    dist_slug = re.sub(r'[^a-z0-9]+', '-', district_name.strip().lower()).strip('-')
+    mandal_slug = re.sub(r'[^a-z0-9]+', '-', mandal_name.strip().lower()).strip('-')
+    url = f"https://villageinfo.in/telangana/{dist_slug}/{mandal_slug}.html"
+    try:
+        resp = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
+        if resp.status_code == 200:
+            # Extract village links matching /telangana/<dist>/<mandal>/<village>.html
+            pattern = rf'/telangana/{re.escape(dist_slug)}/{re.escape(mandal_slug)}/([a-z0-9\-]+)\.html'
+            slugs = set(re.findall(pattern, resp.text, flags=re.IGNORECASE))
+            villages = []
+            for s in slugs:
+                v_title = " ".join(w.capitalize() for w in s.split('-'))
+                if len(v_title) >= 3:
+                    villages.append(v_title)
+            return sorted(list(set(villages)))
+    except Exception:
+        pass
+    return []
+
+def phonetic_skeleton(name: str) -> str:
+    """Normalizes Telugu-English transliteration variants (e.g., Yerraboduthanda vs Errabodu Thanda, Kesupally vs Kesupalli)."""
+    s = re.sub(r'[^a-z0-9]', '', name.lower())
+    # Normalize common Telugu-to-English spelling variations
+    s = s.replace('thanda', 'tanda').replace('thada', 'tanda').replace('thnda', 'tanda')
+    s = s.replace('pally', 'palli').replace('pallie', 'palli').replace('pallay', 'palli')
+    s = s.replace('puram', 'pur').replace('purm', 'pur').replace('pura', 'pur')
+    s = s.replace('madharam', 'madaram').replace('madhram', 'madaram')
+    s = s.replace('raghavapuram', 'ragavapur').replace('raghavapur', 'ragavapur')
+    s = s.replace('bajar', 'bazar').replace('colany', 'colony').replace('colny', 'colony')
+    s = s.replace('dh', 'd').replace('th', 't').replace('bh', 'b').replace('kh', 'k').replace('ph', 'p')
+    s = s.replace('ee', 'i').replace('oo', 'u').replace('aa', 'a')
+    if s.startswith('ye'):
+        s = 'e' + s[2:]
+    s = re.sub(r'(.)\1+', r'\1', s)
+    return s
+
+def extract_raw_locality_from_address(address: str, mandal_hint: str = "", district_hint: str = "") -> str:
+    """Extracts the primary Village, Thanda, Hamlet, or Colony from a CEO Telangana address string."""
+    if not address:
+        return "Unassigned / Review"
+
+    # Remove leading house numbers (e.g. "1-16,", "H.No 3-89,", "4-83/4,", "8-32/K,")
+    cleaned = re.sub(
+        r'^(?:H\.?\s*No\.?|Door\s*No\.?|Plot\s*No\.?|House\s*No\.?)?\s*[\dA-Za-z\-\/]+\s*,\s*',
+        '',
+        address.strip(),
+        flags=re.IGNORECASE
+    )
+    parts = [p.strip() for p in cleaned.split(',') if p.strip()]
+    if not parts:
+        return "Unassigned / Review"
+
+    ignore_admin = set(ALL_KNOWN_MANDALS_AND_DISTRICTS)
+    if mandal_hint and mandal_hint != "N/A":
+        ignore_admin.add(mandal_hint.strip().lower())
+    if district_hint and district_hint != "N/A":
+        ignore_admin.add(district_hint.strip().lower())
+
+    generic_words = {
+        'main road', 'street', 'bazar', 'bazaar', 'village', 'gp', 'post',
+        'mandal', 'district', 'dist', 'telangana', 'india', 'near', 'opp', 'opposite'
+    }
+
+    # Priority 1: Any segment containing a strong habitation/hamlet suffix
+    habitation_suffixes = re.compile(
+        r'\b(thanda|tanda|gudem|palli|pally|puram|peta|pet|wada|vada|nagar|colony|banjara|banjar|kunta|giri|cherla|palem|padu)\b',
+        re.IGNORECASE
+    )
+    # Prefer specific hamlet/thanda over generic "Sc Colony" if both exist
+    specific_habitats = []
+    colony_habitats = []
+    for p in parts:
+        p_clean = re.sub(r'\b(village|gp|mandal|dist|district|post|enkur|enkoor|khammam)\b', '', p, flags=re.IGNORECASE).strip(" -.,")
+        if not p_clean or p_clean.lower() in ignore_admin or p_clean.lower() in generic_words:
+            continue
+        if re.fullmatch(r'[\d\-\/A-Za-z]{1,6}', p_clean) and any(c.isdigit() for c in p_clean):
+            continue
+        if habitation_suffixes.search(p_clean):
+            if re.search(r'\b(colony|ward)\b', p_clean, re.IGNORECASE):
+                colony_habitats.append(p_clean)
+            else:
+                specific_habitats.append(p_clean)
+
+    if specific_habitats:
+        return specific_habitats[0].title()
+
+    # Priority 2: First non-mandal, non-district meaningful place segment
+    for p in parts:
+        p_clean = re.sub(r'\b(village|gp|mandal|dist|district|post)\b', '', p, flags=re.IGNORECASE).strip(" -.,")
+        if not p_clean or p_clean.lower() in ignore_admin or p_clean.lower() in generic_words:
+            continue
+        if re.fullmatch(r'[\d\-\/A-Za-z]{1,6}', p_clean) and any(c.isdigit() for c in p_clean):
+            continue
+        if len(p_clean) >= 3:
+            return p_clean.title()
+
+    if colony_habitats:
+        return colony_habitats[0].title()
+
+    return "Unassigned / Review"
+
+def assign_normalized_villages(df: pd.DataFrame, district_name: str = "", mandal_name: str = "") -> pd.DataFrame:
+    """Normalizes spelling variants across the whole DataFrame and maps to official villageinfo.in names where matched."""
+    if df.empty:
+        return df
+
+    official_villages = fetch_official_villages_from_villageinfo(district_name, mandal_name)
+    official_skel_map = {phonetic_skeleton(v): v for v in official_villages if len(phonetic_skeleton(v)) >= 4}
+
+    raw_localities = [
+        extract_raw_locality_from_address(addr, mandal_name, district_name)
+        for addr in df["Address"].astype(str).tolist()
+    ]
+
+    # Count frequency of each raw locality to pick the cleanest canonical spelling
+    freq = {}
+    for loc in raw_localities:
+        if loc != "Unassigned / Review":
+            freq[loc] = freq.get(loc, 0) + 1
+
+    # Cluster variants by phonetic skeleton
+    skel_to_canonical = {}
+    for loc, count in sorted(freq.items(), key=lambda x: -x[1]):
+        sk = phonetic_skeleton(loc)
+        if not sk or len(sk) < 3:
+            continue
+
+        # 1. Check exact phonetic match against official villageinfo.in revenue villages
+        if sk in official_skel_map:
+            skel_to_canonical[sk] = official_skel_map[sk]
+            continue
+
+        # 2. Check close phonetic match against already-seen canonical clusters
+        matched_sk = None
+        for existing_sk in skel_to_canonical:
+            if sk == existing_sk:
+                matched_sk = existing_sk
+                break
+            if len(sk) >= 6 and len(existing_sk) >= 6:
+                ratio = difflib.SequenceMatcher(None, sk, existing_sk).ratio()
+                if ratio >= 0.86:
+                    matched_sk = existing_sk
+                    break
+
+        if matched_sk:
+            skel_to_canonical[sk] = skel_to_canonical[matched_sk]
+        else:
+            # Clean title formatting (e.g., "Yerraboduthanda" -> "Yerrabodu Thanda")
+            pretty = re.sub(r'([a-z])(Thanda|Tanda|Gudem|Puram|Peta|Nagar|Colony)\b', r'\1 \2', loc)
+            skel_to_canonical[sk] = pretty
+
+    normalized_col = []
+    for loc in raw_localities:
+        if loc == "Unassigned / Review":
+            normalized_col.append(loc)
+        else:
+            sk = phonetic_skeleton(loc)
+            normalized_col.append(skel_to_canonical.get(sk, loc))
+
+    df["Village / Hamlet"] = normalized_col
+    return df
+
+# ==============================================================================
+# PERSISTENT SQLITE CHECKPOINT STORE (PREVENTS RESTARTING FROM PAGE 2)
+# ==============================================================================
+def init_checkpoint_db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS done_pages (
+            file_sig TEXT,
+            page_num_1indexed INTEGER,
+            PRIMARY KEY (file_sig, page_num_1indexed)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS extracted_voters (
+            file_sig TEXT,
+            sl_no INTEGER,
+            elector_name TEXT,
+            relation_name TEXT,
+            village_hamlet TEXT,
+            address TEXT,
+            qualification TEXT,
+            occupation TEXT,
+            dob TEXT,
+            gender TEXT,
+            epic_no TEXT,
+            PRIMARY KEY (file_sig, sl_no)
+        )
+    """)
+    # Migrate older schema if village_hamlet column wasn't present
+    cur.execute("PRAGMA table_info(extracted_voters)")
+    cols = {row[1] for row in cur.fetchall()}
+    if "village_hamlet" not in cols:
+        cur.execute("ALTER TABLE extracted_voters ADD COLUMN village_hamlet TEXT DEFAULT ''")
+    conn.commit()
+    conn.close()
+
+init_checkpoint_db()
+
+def get_completed_pages(file_sig: str) -> set:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    cur = conn.cursor()
+    cur.execute("SELECT page_num_1indexed FROM done_pages WHERE file_sig = ?", (file_sig,))
+    pages = {int(row[0]) for row in cur.fetchall()}
+    conn.close()
+    return pages
+
+def save_page_checkpoint(file_sig: str, page_num_1indexed: int, rows: list):
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    cur = conn.cursor()
+    for r in rows:
+        cur.execute("""
+            INSERT OR REPLACE INTO extracted_voters (
+                file_sig, sl_no, elector_name, relation_name, village_hamlet,
+                address, qualification, occupation, dob, gender, epic_no
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            file_sig,
+            int(r["Sl.No."]),
+            r["Name of Elector"],
+            r["Name of Father / Mother / Husband"],
+            r.get("Village / Hamlet", ""),
+            r["Address"],
+            r["Qualification"],
+            r["Occupation"],
+            r["Date of Birth"],
+            r["Male / Female / Third Gender"],
+            r["EPIC Number of AC (if any)"]
+        ))
+    cur.execute("""
+        INSERT OR REPLACE INTO done_pages VALUES (?, ?)
+    """, (file_sig, int(page_num_1indexed)))
+    conn.commit()
+    conn.close()
+
+def load_checkpoint_df(file_sig: str) -> pd.DataFrame:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    df = pd.read_sql_query("""
+        SELECT
+            sl_no AS "Sl.No.",
+            elector_name AS "Name of Elector",
+            relation_name AS "Name of Father / Mother / Husband",
+            village_hamlet AS "Village / Hamlet",
+            address AS "Address",
+            qualification AS "Qualification",
+            occupation AS "Occupation",
+            dob AS "Date of Birth",
+            gender AS "Male / Female / Third Gender",
+            epic_no AS "EPIC Number of AC (if any)"
+        FROM extracted_voters
+        WHERE file_sig = ?
+        ORDER BY sl_no ASC
+    """, conn, params=(file_sig,))
+    conn.close()
+    if not df.empty:
+        df["Sl.No."] = df["Sl.No."].astype(int)
+    return df
+
+def clear_checkpoint_for_file(file_sig: str):
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("DELETE FROM done_pages WHERE file_sig = ?", (file_sig,))
+    conn.execute("DELETE FROM extracted_voters WHERE file_sig = ?", (file_sig,))
+    conn.commit()
+    conn.close()
 
 # ==============================================================================
 # ULTRA-LIGHT PERSISTENT BACKGROUND + ANIMATED CRYSTAL-GLASS THEME
@@ -91,7 +449,7 @@ def inject_animated_theme():
 
         .main .block-container,
         [data-testid="stMainBlockContainer"] {{
-            max-width: 900px !important;
+            max-width: 940px !important;
             padding-top: 2.0rem !important;
             padding-bottom: 5.5rem !important;
             position: relative !important;
@@ -128,7 +486,7 @@ def inject_animated_theme():
         .floating-sparkle-left {{
             position: fixed;
             top: 16%;
-            left: 31%;
+            left: 30%;
             font-size: 22px;
             pointer-events: none;
             z-index: 5;
@@ -137,7 +495,7 @@ def inject_animated_theme():
         .floating-sparkle-right {{
             position: fixed;
             top: 26%;
-            right: 33%;
+            right: 32%;
             font-size: 22px;
             pointer-events: none;
             z-index: 5;
@@ -309,18 +667,6 @@ def inject_animated_theme():
     """, unsafe_allow_html=True)
 
 inject_animated_theme()
-
-TARGET_COLUMNS = [
-    "Sl.No.",
-    "Name of Elector",
-    "Name of Father / Mother / Husband",
-    "Address",
-    "Qualification",
-    "Occupation",
-    "Date of Birth",
-    "Male / Female / Third Gender",
-    "EPIC Number of AC (if any)"
-]
 
 # ==============================================================================
 # API KEY POOL RETRIEVER
@@ -526,6 +872,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
         "Sl.No.": sl_num,
         "Name of Elector": name,
         "Name of Father / Mother / Husband": rel,
+        "Village / Hamlet": "",
         "Address": addr,
         "Qualification": qual,
         "Occupation": occ,
@@ -599,7 +946,7 @@ Rules:
                     return cleaned_rows, "OK"
                 elif res.status_code == 429:
                     last_err = "429"
-                    time.sleep(0.8)
+                    time.sleep(0.6)
                     continue
                 else:
                     last_err = f"HTTP {res.status_code}"
@@ -645,7 +992,7 @@ def ocr_box_fast(pil_img: Image.Image, box: tuple, psm: int = 6) -> str:
     return pytesseract.image_to_string(enhanced, lang="eng", config=f"--oem 1 --psm {psm}").strip()
 
 def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> list:
-    pix = page.get_pixmap(dpi=125, colorspace=fitz.csGRAY)
+    pix = page.get_pixmap(dpi=120, colorspace=fitz.csGRAY)
     pil_img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
     gray_np = np.asarray(pil_img)
 
@@ -677,29 +1024,19 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
                 ry1 + int(rh * y1_f)
             )
 
-        # Check Name of Elector first; skip empty rows fast
         nm_raw = ocr_box_fast(pil_img, cell_box(1, 0.00, 0.40), psm=6)
         if not filter_pure_english_name(nm_raw):
             nm_raw = ocr_box_fast(pil_img, cell_box(1, 0.00, 0.48), psm=6)
         if not filter_pure_english_name(nm_raw):
             continue
 
-        # Read relation name + relation tag (Father/Husband/Mother)
         rel_name_raw = ocr_box_fast(pil_img, cell_box(2, 0.00, 0.40), psm=6)
         rel_tag_raw = ocr_box_fast(pil_img, cell_box(2, 0.76, 0.98), psm=7)
-
-        # Read Address cleanly
         addr_raw = ocr_box_fast(pil_img, cell_box(3, 0.00, 0.42), psm=6)
-
-        # Read Qualification & Occupation together in 1 strip crop for speed
         qual_raw = ocr_box_fast(pil_img, cell_box(4, 0.00, 0.46), psm=6)
         occ_raw = ocr_box_fast(pil_img, cell_box(5, 0.00, 0.46), psm=6)
-
-        # Read DOB & Gender
         dob_raw = ocr_box_fast(pil_img, cell_box(6, 0.00, 0.46), psm=7)
         gen_raw = ocr_box_fast(pil_img, cell_box(7, 0.00, 0.46), psm=7)
-
-        # Read EPIC Number & AC
         epic_raw = ocr_box_fast(pil_img, cell_box(8, 0.00, 0.62), psm=6)
 
         raw_rec = {
@@ -723,26 +1060,27 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
     return records
 
 # ==============================================================================
-# MASTER INDEX-SAFE STREAMING ORCHESTRATOR
+# CHECKPOINTED RESUMABLE ORCHESTRATOR
 # ==============================================================================
-def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeholder):
+def run_resumable_extraction(uploaded_file_obj, file_sig: str, progress_bar, status_placeholder):
     t_start = time.time()
-    temp_pdf = "/tmp/active_roll_stream.pdf"
 
-    uploaded_file_obj.seek(0)
-    with open(temp_pdf, "wb") as f_out:
-        while True:
-            chunk = uploaded_file_obj.read(1024 * 1024)
-            if not chunk:
-                break
-            f_out.write(chunk)
-    gc.collect()
+    if not os.path.exists(TEMP_PDF_PATH) or st.session_state.get("last_written_sig") != file_sig:
+        uploaded_file_obj.seek(0)
+        with open(TEMP_PDF_PATH, "wb") as f_out:
+            while True:
+                chunk = uploaded_file_obj.read(1024 * 1024)
+                if not chunk:
+                    break
+                f_out.write(chunk)
+        st.session_state["last_written_sig"] = file_sig
+        gc.collect()
 
-    doc = fitz.open(temp_pdf)
+    doc = fitz.open(TEMP_PDF_PATH)
     total_pages = len(doc)
 
-    part_info = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
-    if total_pages > 0:
+    part_info = st.session_state.get("part_meta", {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"})
+    if part_info.get("Part No") == "N/A" and total_pages > 0:
         try:
             p1_text = doc[0].get_text() or ""
             if len(p1_text.strip()) < 30:
@@ -762,16 +1100,22 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
             dist_m = re.search(r'District\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
             if dist_m:
                 part_info["District"] = dist_m.group(1).strip().split('\n')[0]
+            st.session_state["part_meta"] = part_info
         except Exception:
             pass
 
     start_idx = 1 if total_pages > 1 else 0
-    target_indices = [idx for idx in range(start_idx, total_pages) if 0 <= idx < len(doc)]
-    total_targets = max(1, len(target_indices))
+    done_pages = get_completed_pages(file_sig)
+    remaining_indices = [
+        idx for idx in range(start_idx, total_pages)
+        if 0 <= idx < len(doc) and (idx + 1) not in done_pages
+    ]
+
+    total_span = max(1, total_pages - start_idx)
+    already_done_count = len(done_pages)
 
     api_keys = get_api_keys()
-    records_by_sl = {}
-    engine_used = "Fast Index-Safe Column Engine"
+    engine_used = "Resumable Column Engine (Auto-Checkpoint)"
 
     def update_glass_status(msg: str):
         elapsed = time.time() - t_start
@@ -782,83 +1126,60 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
         </div>
         """, unsafe_allow_html=True)
 
-    # Step A: Attempt Gemini Vision on first batch
-    if api_keys and len(target_indices) > 0:
-        batch_size = 6
-        first_idxs = [idx for idx in target_indices[:batch_size] if 0 <= idx < len(doc)]
-        b64_first = []
-        for p_idx in first_idxs:
-            try:
-                pix = doc[p_idx].get_pixmap(dpi=125, colorspace=fitz.csGRAY)
-                img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                buf = io.BytesIO()
-                img.save(buf, format="JPEG", quality=75)
-                b64_first.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-                img.close()
-                del img, pix
-                fitz.TOOLS.store_shrink(100)
-            except Exception:
-                continue
+    chunk_limit = 8
+    processed_this_cycle = 0
 
-        first_rows, _ = extract_batch_with_gemini(b64_first, api_keys[0])
-        del b64_first
-        if first_rows:
-            engine_used = f"Gemini Vision AI ({len(api_keys)} Keys)"
-            for r in first_rows:
-                records_by_sl[r["Sl.No."]] = r
-
-            for b_i, i in enumerate(range(batch_size, len(target_indices), batch_size), start=1):
-                b_idxs = [idx for idx in target_indices[i : i + batch_size] if 0 <= idx < len(doc)]
-                b64_list = []
-                for p_idx in b_idxs:
-                    try:
-                        pix = doc[p_idx].get_pixmap(dpi=125, colorspace=fitz.csGRAY)
-                        img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
-                        buf = io.BytesIO()
-                        img.save(buf, format="JPEG", quality=75)
-                        b64_list.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
-                        img.close()
-                        del img, pix
-                        fitz.TOOLS.store_shrink(100)
-                    except Exception:
-                        continue
-
-                assigned_key = api_keys[b_i % len(api_keys)]
-                b_rows, _ = extract_batch_with_gemini(b64_list, assigned_key)
-                del b64_list
-                for r in b_rows:
-                    records_by_sl[r["Sl.No."]] = r
-
-                progress_bar.progress(min(1.0, (i + batch_size) / total_targets))
-                update_glass_status(f"[{engine_used}] Extracted {len(records_by_sl):,} records...")
-                if b_i % 3 == 0:
-                    gc.collect()
-
-    # Step B: Index-Safe Page-by-Page Sweep (strictly checks 0 <= p_idx < len(doc))
-    for step_i, p_idx in enumerate(target_indices):
+    for p_idx in remaining_indices:
         current_doc_len = len(doc)
         if p_idx < 0 or p_idx >= current_doc_len:
             break
 
         p_num_1 = p_idx + 1
-        needed_sls = [(p_num_1 - 2) * 4 + (r_i + 1) for r_i in range(4)]
-        if any(sl not in records_by_sl for sl in needed_sls):
+        page_rows = []
+
+        if api_keys:
+            try:
+                pix = doc[p_idx].get_pixmap(dpi=120, colorspace=fitz.csGRAY)
+                img = Image.frombytes("L", [pix.width, pix.height], pix.samples)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=76)
+                b64_single = base64.b64encode(buf.getvalue()).decode("utf-8")
+                img.close()
+                del img, pix
+                fitz.TOOLS.store_shrink(100)
+
+                key_idx = p_num_1 % len(api_keys)
+                gem_rows, _ = extract_batch_with_gemini([b64_single], api_keys[key_idx])
+                del b64_single
+                if gem_rows:
+                    engine_used = f"Gemini Vision AI ({len(api_keys)} Keys)"
+                    page_rows = gem_rows
+            except Exception:
+                page_rows = []
+
+        if not page_rows:
             try:
                 page_rows = extract_single_page_streaming(doc[p_idx], p_num_1)
-                for r in page_rows:
-                    if r["Sl.No."] not in records_by_sl:
-                        records_by_sl[r["Sl.No."]] = r
             except IndexError:
                 break
             except Exception:
-                pass
+                page_rows = []
 
-        if step_i % 5 == 0 or step_i == total_targets - 1:
-            progress_bar.progress(min(1.0, (step_i + 1) / total_targets))
-            update_glass_status(
-                f"[{engine_used}] Extracting Exact Columns: {len(records_by_sl):,} electors ready (Page {p_num_1} of {current_doc_len})"
-            )
+        save_page_checkpoint(file_sig, p_num_1, page_rows)
+        already_done_count += 1
+        processed_this_cycle += 1
+
+        progress_bar.progress(min(1.0, already_done_count / total_span))
+        current_df = load_checkpoint_df(file_sig)
+        update_glass_status(
+            f"[{engine_used}] Saved {len(current_df):,} electors (Page {p_num_1} of {current_doc_len})"
+        )
+
+        if processed_this_cycle % 4 == 0:
             gc.collect()
+
+        if processed_this_cycle >= chunk_limit:
+            break
 
     try:
         doc.close()
@@ -866,68 +1187,119 @@ def process_pdf_to_clean_records(uploaded_file_obj, progress_bar, status_placeho
         pass
     fitz.TOOLS.store_shrink(100)
     gc.collect()
-    progress_bar.empty()
-    status_placeholder.empty()
 
-    df = pd.DataFrame(list(records_by_sl.values()), columns=TARGET_COLUMNS)
-    if not df.empty:
-        df["Sl.No."] = df["Sl.No."].astype(int)
-        df = df.sort_values(by="Sl.No.", ascending=True).reset_index(drop=True)
-    return df, part_info, engine_used, round(time.time() - t_start, 1)
+    updated_done = get_completed_pages(file_sig)
+    still_has_more = any(
+        (idx + 1) not in updated_done
+        for idx in range(start_idx, total_pages)
+    )
+
+    return load_checkpoint_df(file_sig), part_info, engine_used, round(time.time() - t_start, 1), still_has_more
 
 # ==============================================================================
-# FORMATTED EXCEL & COMPRESSED ZIP BUILDERS
+# MULTI-SHEET EXCEL GENERATOR (MASTER ROLL + VILLAGE SUMMARY + VILLAGE TABS)
 # ==============================================================================
-def build_excel_bytes(df: pd.DataFrame) -> bytes:
+def sanitize_sheet_name(raw_name: str, used_names: set) -> str:
+    """Creates a valid, unique <= 31-character Excel sheet tab name."""
+    cleaned = re.sub(r'[\\\/\?\*\[\]\:]', ' ', str(raw_name)).strip()
+    cleaned = re.sub(r'\s+', ' ', cleaned)
+    if not cleaned:
+        cleaned = "Other_Habitation"
+    base = cleaned[:28]
+    candidate = base
+    counter = 2
+    while candidate.lower() in used_names:
+        suffix = f"_{counter}"
+        candidate = f"{base[:31 - len(suffix)]}{suffix}"
+        counter += 1
+    used_names.add(candidate.lower())
+    return candidate
+
+def style_worksheet(ws, df_sheet: pd.DataFrame, header_hex: str = "AD1457"):
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Electoral_Roll")
-        ws = writer.sheets["Electoral_Roll"]
+    header_fill = PatternFill(start_color=header_hex, end_color=header_hex, fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    cell_font = Font(name="Calibri", size=11, bold=False, color="1E293B")
+    zebra_fill = PatternFill(start_color="FFF5F8", end_color="FFF5F8", fill_type="solid")
+    thin_border = Border(
+        left=Side(style="thin", color="E2E8F0"),
+        right=Side(style="thin", color="E2E8F0"),
+        top=Side(style="thin", color="E2E8F0"),
+        bottom=Side(style="thin", color="E2E8F0")
+    )
 
-        header_fill = PatternFill(start_color="AD1457", end_color="AD1457", fill_type="solid")
-        header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-        cell_font = Font(name="Calibri", size=11, bold=False, color="1E293B")
-        zebra_fill = PatternFill(start_color="FFF5F8", end_color="FFF5F8", fill_type="solid")
-        thin_border = Border(
-            left=Side(style="thin", color="E2E8F0"),
-            right=Side(style="thin", color="E2E8F0"),
-            top=Side(style="thin", color="E2E8F0"),
-            bottom=Side(style="thin", color="E2E8F0")
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    for col_idx, col_name in enumerate(df_sheet.columns, 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = thin_border
+
+        max_len = max(
+            df_sheet[col_name].astype(str).map(len).max() if not df_sheet.empty else 12,
+            len(str(col_name))
         )
+        ws.column_dimensions[cell.column_letter].width = min(max_len + 5, 46)
 
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions
+    ws.row_dimensions[1].height = 28
 
-        for col_idx, col_name in enumerate(df.columns, 1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-            cell.border = thin_border
-
-            max_len = max(
-                df[col_name].astype(str).map(len).max() if not df.empty else 12,
-                len(str(col_name))
+    for r_idx in range(2, len(df_sheet) + 2):
+        ws.row_dimensions[r_idx].height = 22
+        for c_idx in range(1, len(df_sheet.columns) + 1):
+            c = ws.cell(row=r_idx, column=c_idx)
+            c.font = cell_font
+            c.border = thin_border
+            c.alignment = Alignment(
+                horizontal="center" if c_idx in [1, 8, 9] else "left",
+                vertical="center"
             )
-            col_letter = cell.column_letter
-            ws.column_dimensions[col_letter].width = min(max_len + 5, 48)
+            if r_idx % 2 == 0:
+                c.fill = zebra_fill
 
-        ws.row_dimensions[1].height = 28
+def build_multisheet_excel_bytes(df: pd.DataFrame, include_village_tabs: bool = True) -> bytes:
+    output = io.BytesIO()
+    used_tab_names = set()
 
-        for r_idx in range(2, len(df) + 2):
-            ws.row_dimensions[r_idx].height = 22
-            for c_idx in range(1, len(df.columns) + 1):
-                c = ws.cell(row=r_idx, column=c_idx)
-                c.font = cell_font
-                c.border = thin_border
-                c.alignment = Alignment(
-                    horizontal="center" if c_idx in [1, 7, 8] else "left",
-                    vertical="center"
-                )
-                if r_idx % 2 == 0:
-                    c.fill = zebra_fill
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        # Sheet 1: Master Electoral Roll
+        df.to_excel(writer, index=False, sheet_name="Master_Roll")
+        used_tab_names.add("master_roll")
+        style_worksheet(writer.sheets["Master_Roll"], df, header_hex="AD1457")
+
+        # Sheet 2: Village / Hamlet Summary Breakdown
+        if "Village / Hamlet" in df.columns and not df.empty:
+            summary_rows = []
+            grouped = df.groupby("Village / Hamlet", dropna=False)
+            for v_name, grp in grouped:
+                male_cnt = int((grp["Male / Female / Third Gender"] == "Male").sum())
+                female_cnt = int((grp["Male / Female / Third Gender"] == "Female").sum())
+                other_cnt = int((grp["Male / Female / Third Gender"] == "Third Gender").sum())
+                summary_rows.append({
+                    "Village / Hamlet": v_name,
+                    "Total Voters": len(grp),
+                    "Male Voters": male_cnt,
+                    "Female Voters": female_cnt,
+                    "Third Gender": other_cnt,
+                    "Sl.No. Range": f"{int(grp['Sl.No.'].min())} - {int(grp['Sl.No.'].max())}"
+                })
+            summary_df = pd.DataFrame(summary_rows).sort_values(by="Total Voters", ascending=False).reset_index(drop=True)
+            summary_df.insert(0, "S.No.", range(1, len(summary_df) + 1))
+
+            summary_df.to_excel(writer, index=False, sheet_name="Village_Summary")
+            used_tab_names.add("village_summary")
+            style_worksheet(writer.sheets["Village_Summary"], summary_df, header_hex="880E4F")
+
+            # Individual Tabs per Village / Hamlet (sorted by voter count descending)
+            if include_village_tabs:
+                for v_name in summary_df["Village / Hamlet"].tolist():
+                    v_df = df[df["Village / Hamlet"] == v_name].sort_values(by="Sl.No.").reset_index(drop=True)
+                    tab_title = sanitize_sheet_name(v_name, used_tab_names)
+                    v_df.to_excel(writer, index=False, sheet_name=tab_title)
+                    style_worksheet(writer.sheets[tab_title], v_df, header_hex="C2185B")
 
     return output.getvalue()
 
@@ -943,8 +1315,8 @@ def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
 st.markdown("""
 <div class="header-banner">
     <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
-    <h2>⚡ Electoral Roll PDF to Clean English Excel Console</h2>
-    <p>Extracts Page 2 to Last Page into 9 clean English columns (Sl.No. through EPIC Number), with purified PDF addresses, live editing, and Excel (.xlsx) / Compressed (.zip) export.</p>
+    <h2>⚡ Electoral Roll PDF to Village-Wise Clean English Excel Console</h2>
+    <p>Extracts Page 2 to Last Page with automatic Village / Hamlet classification, spelling normalization, live mobilization filters, and multi-sheet Excel (.xlsx) / Compressed (.zip) export.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -954,141 +1326,193 @@ with st.expander(f"⚙️ API Key Configuration ({active_keys_count} Keys Active
     if k_in:
         st.session_state["custom_api_key"] = k_in
 
-if "elector_df" not in st.session_state:
-    st.session_state.elector_df = None
 if "part_meta" not in st.session_state:
-    st.session_state.part_meta = {}
-if "processed_sig" not in st.session_state:
-    st.session_state.processed_sig = ""
+    st.session_state.part_meta = {"Part No": "N/A", "Mandal": "N/A", "District": "N/A"}
 if "last_engine" not in st.session_state:
     st.session_state.last_engine = ""
 if "last_time" not in st.session_state:
     st.session_state.last_time = 0.0
 
 uploaded_pdf = st.file_uploader(
-    "📁 Attach Electoral Roll PDF File (Automatically Extracts Page 2 to Last Page)",
+    "📁 Attach Electoral Roll PDF File (Automatically Extracts, Normalizes Villages & Resumes)",
     type=["pdf"],
     key="electoral_roll_pdf_uploader"
 )
 
 if uploaded_pdf is not None:
-    sig = f"{uploaded_pdf.name}_{uploaded_pdf.size}_{st.session_state.get('custom_api_key', '')}"
-    if st.session_state.processed_sig != sig:
-        progress = st.progress(0)
+    file_sig = f"{uploaded_pdf.name}_{uploaded_pdf.size}_{st.session_state.get('custom_api_key', '')}"
+    done_pages_set = get_completed_pages(file_sig)
+
+    if not os.path.exists(TEMP_PDF_PATH) or st.session_state.get("last_written_sig") != file_sig:
+        uploaded_pdf.seek(0)
+        with open(TEMP_PDF_PATH, "wb") as f_out:
+            while True:
+                chunk = uploaded_pdf.read(1024 * 1024)
+                if not chunk:
+                    break
+                f_out.write(chunk)
+        st.session_state["last_written_sig"] = file_sig
+
+    with fitz.open(TEMP_PDF_PATH) as tmp_doc:
+        total_pdf_pages = len(tmp_doc)
+
+    start_idx = 1 if total_pdf_pages > 1 else 0
+    total_span = max(1, total_pdf_pages - start_idx)
+    has_pending_pages = any((idx + 1) not in done_pages_set for idx in range(start_idx, total_pdf_pages))
+
+    if has_pending_pages:
+        progress = st.progress(min(1.0, len(done_pages_set) / total_span))
         status_box = st.empty()
-        df_res, meta_res, eng_used, elapsed_sec = process_pdf_to_clean_records(uploaded_pdf, progress, status_box)
-        st.session_state.elector_df = df_res
+        df_res, meta_res, eng_used, elapsed_sec, still_more = run_resumable_extraction(
+            uploaded_pdf, file_sig, progress, status_box
+        )
         st.session_state.part_meta = meta_res
         st.session_state.last_engine = eng_used
-        st.session_state.last_time = elapsed_sec
-        st.session_state.processed_sig = sig
-        st.rerun()
-
-if st.session_state.elector_df is not None and not st.session_state.elector_df.empty:
-    df_current = st.session_state.elector_df
-    meta = st.session_state.part_meta
-
-    m1, m2, m3, m4, m5 = st.columns(5)
-    total_electors = len(df_current)
-    male_count = len(df_current[df_current["Male / Female / Third Gender"] == "Male"])
-    female_count = len(df_current[df_current["Male / Female / Third Gender"] == "Female"])
-    part_no = meta.get("Part No", "N/A")
-    mandal_name = meta.get("Mandal", "N/A")
-
-    m1.metric("Extracted Electors", f"{total_electors:,}")
-    m2.metric("Male Voters", f"{male_count:,}")
-    m3.metric("Female Voters", f"{female_count:,}")
-    m4.metric("Part Number", f"{part_no}")
-    m5.metric("Mandal", f"{mandal_name}")
-
-    max_sl = int(df_current["Sl.No."].max())
-    missing_sl = sorted(list(set(range(1, max_sl + 1)) - set(df_current["Sl.No."].astype(int).tolist())))
-    if not missing_sl:
-        st.success(f"✅ [{st.session_state.last_engine}] Completed in **{st.session_state.last_time}s** — 100% Exact Match: All {total_electors:,} voters (Sl.No. 1 to {max_sl:,}) extracted in sequence!")
-    else:
-        st.warning(f"⚠️ Completed in **{st.session_state.last_time}s** — Extracted {total_electors:,} rows (Sl.No. 1 to {max_sl:,}). Missing Sl.No.: {missing_sl}")
-
-    with st.expander("📊 Live Constituency Visual Analytics (Gender & Qualification Breakdown)", expanded=False):
-        v_col1, v_col2 = st.columns(2)
-        with v_col1:
-            st.markdown("**Gender Distribution**")
-            g_counts = df_current["Male / Female / Third Gender"].value_counts()
-            st.bar_chart(g_counts, color="#E61A8D")
-        with v_col2:
-            st.markdown("**Top Qualifications**")
-            q_counts = df_current["Qualification"].replace("", pd.NA).dropna().value_counts().head(8)
-            st.bar_chart(q_counts, color="#AD1457")
-
-    st.divider()
-
-    f_col1, f_col2 = st.columns([2, 1])
-    with f_col1:
-        search_query = st.text_input(
-            "🔍 Search Elector Name, Relation, Address, or EPIC Number:",
-            placeholder="Type name, EPIC (e.g. SLP0993386), or village..."
-        )
-    with f_col2:
-        gender_filter = st.selectbox(
-            "Filter by Gender:",
-            ["All", "Male", "Female", "Third Gender"]
-        )
-
-    view_df = df_current.copy()
-    if gender_filter != "All":
-        view_df = view_df[view_df["Male / Female / Third Gender"] == gender_filter]
-    if search_query.strip():
-        q = search_query.strip().lower()
-        mask = view_df.apply(lambda r: r.astype(str).str.lower().str.contains(q, regex=False).any(), axis=1)
-        view_df = view_df[mask]
-
-    st.markdown("### ✏️ Editable Electoral Roll Sheet (Click any cell to edit, add, or delete rows)")
-    edited_df = st.data_editor(
-        view_df,
-        use_container_width=True,
-        height=540,
-        num_rows="dynamic",
-        column_config={
-            "Sl.No.": st.column_config.NumberColumn("Sl.No.", format="%d", step=1)
-        },
-        key="editable_elector_sheet"
-    )
-
-    if not search_query.strip() and gender_filter == "All":
-        st.session_state.elector_df = edited_df
-
-    st.divider()
-
-    st.markdown("### 📥 Export & Download Options")
-    base_name = uploaded_pdf.name.rsplit(".", 1)[0] if uploaded_pdf else f"Electoral_Roll_Part_{part_no}"
-    timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M")
-    excel_filename = f"{base_name}_Clean_English_{timestamp_tag}.xlsx"
-    zip_filename = f"{base_name}_Compressed_{timestamp_tag}.zip"
-
-    excel_data = build_excel_bytes(edited_df)
-    zip_data = build_zip_bytes(excel_data, excel_filename)
-
-    dl_col1, dl_col2, dl_col3 = st.columns([1.2, 1.2, 1])
-    with dl_col1:
-        st.download_button(
-            label=f"📗 Download Clean Excel (.xlsx) — {len(edited_df):,} Rows",
-            data=excel_data,
-            file_name=excel_filename,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
-        )
-    with dl_col2:
-        st.download_button(
-            label=f"🗜️ Download Compressed File (.zip) — Fast Share",
-            data=zip_data,
-            file_name=zip_filename,
-            mime="application/zip",
-            use_container_width=True
-        )
-    with dl_col3:
-        if st.button("🔄 Clear & Upload New PDF", use_container_width=True):
-            st.session_state.elector_df = None
-            st.session_state.processed_sig = ""
+        st.session_state.last_time = round(st.session_state.get("last_time", 0.0) + elapsed_sec, 1)
+        if still_more:
             st.rerun()
 
-elif st.session_state.elector_df is not None and st.session_state.elector_df.empty:
-    st.warning("⚠️ No elector rows could be detected in this PDF.")
+    df_current = load_checkpoint_df(file_sig)
+    if not df_current.empty:
+        meta = st.session_state.part_meta
+        dist_name = meta.get("District", "N/A")
+        mandal_name = meta.get("Mandal", "N/A")
+        part_no = meta.get("Part No", "N/A")
+
+        # Apply Village/Hamlet Extraction + Canonical Spelling Normalization
+        df_current = assign_normalized_villages(df_current, dist_name, mandal_name)
+
+        m1, m2, m3, m4, m5 = st.columns(5)
+        total_electors = len(df_current)
+        male_count = len(df_current[df_current["Male / Female / Third Gender"] == "Male"])
+        female_count = len(df_current[df_current["Male / Female / Third Gender"] == "Female"])
+        unique_villages = df_current["Village / Hamlet"].nunique()
+
+        m1.metric("Total Electors", f"{total_electors:,}")
+        m2.metric("Male Voters", f"{male_count:,}")
+        m3.metric("Female Voters", f"{female_count:,}")
+        m4.metric("Villages / Hamlets", f"{unique_villages}")
+        m5.metric("Part / Mandal", f"{part_no} • {mandal_name}")
+
+        max_sl = int(df_current["Sl.No."].max())
+        missing_sl = sorted(list(set(range(1, max_sl + 1)) - set(df_current["Sl.No."].astype(int).tolist())))
+        if not missing_sl:
+            st.success(f"✅ [{st.session_state.last_engine}] Completed in **{st.session_state.last_time}s** — All {total_electors:,} voters (Sl.No. 1 to {max_sl:,}) extracted & grouped across {unique_villages} Villages/Hamlets!")
+        else:
+            st.warning(f"⚠️ Extracted {total_electors:,} rows (Sl.No. 1 to {max_sl:,}). Missing Sl.No.: {missing_sl}")
+
+        with st.expander("📊 Village / Hamlet & Constituency Voter Strength Breakdown", expanded=False):
+            v_col1, v_col2 = st.columns(2)
+            with v_col1:
+                st.markdown("**Top Villages / Hamlets by Voter Count**")
+                v_counts = df_current["Village / Hamlet"].value_counts().head(12)
+                st.bar_chart(v_counts, color="#E61A8D")
+            with v_col2:
+                st.markdown("**Top Qualifications**")
+                q_counts = df_current["Qualification"].replace("", pd.NA).dropna().value_counts().head(8)
+                st.bar_chart(q_counts, color="#AD1457")
+
+        st.divider()
+
+        # ======================================================================
+        # MULTI-DIMENSIONAL MOBILIZATION FILTER CONTROLS
+        # ======================================================================
+        st.markdown("### 🎯 Village / Hamlet & Mobilization Filter Controls")
+        f_col1, f_col2, f_col3 = st.columns([1.4, 1.0, 1.4])
+
+        village_counts_map = df_current["Village / Hamlet"].value_counts().to_dict()
+        village_options = ["All Villages / Hamlets"] + [
+            f"{v} ({cnt} voters)" for v, cnt in village_counts_map.items()
+        ]
+        with f_col1:
+            selected_village_label = st.selectbox(
+                "🏘️ Filter by Village / Hamlet / Thanda:",
+                village_options
+            )
+
+        with f_col2:
+            gender_filter = st.selectbox(
+                "👤 Filter by Gender:",
+                ["All", "Male", "Female", "Third Gender"]
+            )
+
+        with f_col3:
+            search_query = st.text_input(
+                "🔍 Search Name, Surname, Occupation, or EPIC:",
+                placeholder="e.g. Bhukya, Teacher, SLP0993386..."
+            )
+
+        view_df = df_current.copy()
+        selected_village_clean = "All"
+        if selected_village_label != "All Villages / Hamlets":
+            selected_village_clean = selected_village_label.rsplit(" (", 1)[0]
+            view_df = view_df[view_df["Village / Hamlet"] == selected_village_clean]
+
+        if gender_filter != "All":
+            view_df = view_df[view_df["Male / Female / Third Gender"] == gender_filter]
+
+        if search_query.strip():
+            q = search_query.strip().lower()
+            mask = view_df.apply(lambda r: r.astype(str).str.lower().str.contains(q, regex=False).any(), axis=1)
+            view_df = view_df[mask]
+
+        st.markdown(f"### ✏️ Editable Electoral Roll Sheet — Showing **{len(view_df):,}** Voters (Click any cell to edit Village/Hamlet or Voter Details)")
+        edited_df = st.data_editor(
+            view_df,
+            use_container_width=True,
+            height=540,
+            num_rows="dynamic",
+            column_config={
+                "Sl.No.": st.column_config.NumberColumn("Sl.No.", format="%d", step=1),
+                "Village / Hamlet": st.column_config.TextColumn("Village / Hamlet", help="Edit to reassign voter's village or hamlet")
+            },
+            key="editable_elector_sheet"
+        )
+
+        st.divider()
+
+        # ======================================================================
+        # MULTI-SHEET EXCEL & FILTERED EXPORT CONTROLS
+        # ======================================================================
+        st.markdown("### 📥 Export Village-Wise Multi-Sheet Excel & Shareable ZIP")
+        include_tabs = st.checkbox(
+            "📑 Create Separate Excel Sheet Tabs for Each Village / Hamlet (Recommended for Mandal & Village Coordinators)",
+            value=True
+        )
+
+        base_name = uploaded_pdf.name.rsplit(".", 1)[0] if uploaded_pdf else f"Electoral_Roll_Part_{part_no}"
+        if selected_village_clean != "All":
+            safe_v_tag = re.sub(r'[^A-Za-z0-9]+', '_', selected_village_clean).strip('_')
+            base_name = f"{base_name}_{safe_v_tag}"
+
+        timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M")
+        excel_filename = f"{base_name}_VillageWise_{timestamp_tag}.xlsx"
+        zip_filename = f"{base_name}_Compressed_{timestamp_tag}.zip"
+
+        excel_data = build_multisheet_excel_bytes(edited_df, include_village_tabs=include_tabs)
+        zip_data = build_zip_bytes(excel_data, excel_filename)
+
+        dl_col1, dl_col2, dl_col3 = st.columns([1.3, 1.2, 1])
+        with dl_col1:
+            st.download_button(
+                label=f"📗 Download Multi-Sheet Excel (.xlsx) — {len(edited_df):,} Rows",
+                data=excel_data,
+                file_name=excel_filename,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True
+            )
+        with dl_col2:
+            st.download_button(
+                label=f"🗜️ Download Compressed File (.zip) — Fast Share",
+                data=zip_data,
+                file_name=zip_filename,
+                mime="application/zip",
+                use_container_width=True
+            )
+        with dl_col3:
+            if st.button("🔄 Re-Extract From Page 2", use_container_width=True):
+                clear_checkpoint_for_file(file_sig)
+                st.session_state.last_time = 0.0
+                st.rerun()
+    else:
+        st.warning("⚠️ No elector rows could be detected in this PDF.")
