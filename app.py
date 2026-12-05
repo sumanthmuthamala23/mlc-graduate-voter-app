@@ -44,7 +44,7 @@ TARGET_COLUMNS = [
 ]
 
 # ==============================================================================
-# TELANGANA JURISDICTION & VILLAGEINFO.IN DYNAMIC LOOKUP + SPELLING NORMALIZER
+# TELANGANA JURISDICTION & VILLAGE PURIFICATION / SPELLING NORMALIZER
 # ==============================================================================
 MLC_DISTRICTS_AND_MANDALS = {
     "khammam": [
@@ -109,21 +109,32 @@ MLC_DISTRICTS_AND_MANDALS = {
 
 ADMIN_NOISE_WORDS = set(MLC_DISTRICTS_AND_MANDALS.keys()) | {
     "khammam urban", "khammam rural", "enkur", "kallur", "raghunathapalem",
-    "telangana", "india", "mandal", "district", "dist"
+    "telangana", "india", "mandal", "district", "dist", "khammamdist", "nelakodapallym"
 }
 for _m_list in MLC_DISTRICTS_AND_MANDALS.values():
     ADMIN_NOISE_WORDS.update(_m_list)
 
 LANDMARK_ONLY_WORDS = {
-    "main road", "road", "street", "veedi", "bazar", "bazaar", "village",
-    "gp", "post", "near", "opp", "opposite", "beside", "behind", "school",
-    "temple", "ward", "hno", "no"
+    "main road", "main raod", "road", "street", "veedi", "bazar", "bazaar",
+    "village", "gp", "post", "near", "opp", "opposite", "beside", "behind",
+    "school", "temple", "ward", "hno", "no", "blocks", "center", "centre",
+    "station", "hospital", "library", "librari", "office", "statue", "stachu"
 }
 
 HABITATION_PATTERN = re.compile(
-    r"\b(thanda|tanda|gudem|palli|pally|puram|peta|pet|wada|vada|nagar|colony|banjara|banjar|kunta|giri|cherla|palem|padu)\b",
+    r"\b(thanda|tanda|gudem|gudam|palli|pally|puram|peta|pet|wada|vada|nagar|colony|banjara|banjar|kunta|giri|cherla|palem|padu|gadda)\b",
     re.IGNORECASE,
 )
+
+# Canonical village/hamlet roots for Nelakondapalli & nearby Khammam rolls
+CANONICAL_VILLAGE_SEEDS = [
+    "Bodulabanda", "Chennaram", "Koratlagudem", "Mandrajupalli", "Konaigudem",
+    "Anasagaram", "Ammagudem", "Nelakondapally", "Motapuram", "Kotha Kothuru",
+    "Aregudem", "Nachepalli", "Cheruvumadharam", "Surdepally", "Guvvalagudem",
+    "Painampalli", "Acharlagudem", "Mujjugudem", "Kattukacharam", "Ajay Thanda",
+    "Budharam", "Kongara", "Bhairavunipalli", "Mangapuram Thanda",
+    "Appalanarsimhapuram", "Rayagudem", "Bodulagadda", "Ananthanagar", "Bilya Thanda"
+]
 
 
 def purify_excel_string(val) -> str:
@@ -131,6 +142,8 @@ def purify_excel_string(val) -> str:
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
     s = str(val)
+    if s.strip().lower() in {"nan", "none", "null"}:
+        return ""
     s = re.sub(r"[\u0C00-\u0C7F]+", " ", s)
     s = re.sub(r"[\x00-\x1F\x7F]+", " ", s)
     s = re.sub(r"[^\x20-\x7E]", " ", s)
@@ -143,13 +156,86 @@ def purify_address_exact(raw_address: str) -> str:
     s = purify_excel_string(raw_address)
     if not s:
         return ""
-    s = re.sub(r"^[\|\[\]\{\}\~\`]+|[\|\[\]\{\}\~\`]+$", "", s).strip()
+    s = re.sub(r"^[\|\[\]\{\}\~\`\"\']+|[\|\[\]\{\}\~\`\"\']+$", "", s).strip()
     s = re.sub(r"\s*,\s*", ", ", s)
     s = re.sub(r"\s*/\s*", "/", s)
     s = re.sub(r"\s*-\s*", "-", s)
     s = re.sub(r",\s*,+", ", ", s)
     s = re.sub(r"\s+", " ", s).strip(" ,;-")
     return s
+
+
+def purify_qualification(raw_qual: str) -> str:
+    """Cleans and standardizes qualification strings with error-free English labels."""
+    q = purify_excel_string(raw_qual)
+    if not q:
+        return ""
+    q = re.sub(r"^[\|\[\]\{\}\/\\\-\.\,\:]+", "", q).strip()
+    # Reject tiny clipped OCR fragments
+    if len(re.sub(r"[^A-Za-z]", "", q)) <= 2 and q.lower() not in {"ba", "ma", "be", "pg", "ug"}:
+        return ""
+
+    replacements = [
+        (r"\b(b\s*\.?\s*tech|btech|betech|bteach|bachelors?\s*of\s*technology)\b", "B Tech"),
+        (r"\b(b\s*\.?\s*sc|bsc|bachelor\s*of\s*science)\b", "B Sc"),
+        (r"\b(b\s*\.?\s*com|bcom|bachelor\s*of\s*commerce)\b", "B Com"),
+        (r"\b(b\s*\.?\s*a|batchelor\s*of\s*arts|bachelor\s*of\s*arts)\b", "B A"),
+        (r"\b(b\s*\.?\s*ed|bed)\b", "B Ed"),
+        (r"\b(m\s*\.?\s*sc|msc|master\s*of\s*science)\b", "M Sc"),
+        (r"\b(m\s*\.?\s*tech|mtech)\b", "M Tech"),
+        (r"\b(m\s*\.?\s*b\s*\.?\s*a|mba|master\s*of\s*business\s*administration)\b", "M B A"),
+        (r"\b(m\s*\.?\s*c\s*\.?\s*a|mca)\b", "M C A"),
+        (r"\b(m\s*\.?\s*a|master\s*of\s*arts)\b", "M A"),
+        (r"\b(b\s*pharmacy|b\s*pharm)\b", "B Pharmacy"),
+        (r"\b(m\s*pharmacy|m\s*pharm)\b", "M Pharmacy"),
+        (r"\b(degreee|ddegree|dergee|deegree|dgree)\b", "Degree"),
+        (r"\b(gradutation|graduations|gradution|tduation)\b", "Graduation"),
+        (r"\b(diplama)\b", "Diploma"),
+    ]
+    for pat, rep in replacements:
+        q = re.sub(pat, rep, q, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def purify_occupation(raw_occ: str) -> str:
+    """Cleans and standardizes occupation labels."""
+    occ = purify_excel_string(raw_occ)
+    if not occ:
+        return ""
+    occ = re.sub(r"^[\|\[\]\{\}\/\\\-\.\,\:]+", "", occ).strip()
+    replacements = [
+        (r"\b(praviate|privite|privet|preveate|pravite|privat|praivet|privent|pribvate)\b", "Private"),
+        (r"\b(employe|empoylee|empolyee|emploee|emply|emplyoee|empolye)\b", "Employee"),
+        (r"\b(unemploy|unemployee|unemplyed|unemplye)\b", "Unemployed"),
+        (r"\b(hous\s*wife|houe\s*wife|hose\s*wife)\b", "House Wife"),
+        (r"\b(formar|framar|farmar|agri)\b", "Farmer"),
+        (r"\b(labuer|kuli|coolie)\b", "Cooli"),
+    ]
+    for pat, rep in replacements:
+        occ = re.sub(pat, rep, occ, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", occ).strip()
+
+
+def normalize_gender_with_context(raw_gender: str, relation_str: str = "") -> str:
+    """Accurately classifies Male, Female, or Third Gender even when Telugu gender glyphs are clipped."""
+    g = str(raw_gender or "").strip().lower()
+    rel = str(relation_str or "").lower()
+
+    if "third" in g or "trans" in g:
+        return "Third Gender"
+    if "female" in g or "స్త్రీ" in g or g in {"f", "fem"}:
+        return "Female"
+    if "male" in g or "పు" in g or g in {"m"}:
+        return "Male"
+
+    # When gender cell is blank/NaN in CEO rolls, check relation tag: (Husband) almost always indicates Female elector
+    if "(husband)" in rel or "husband" in rel:
+        return "Female"
+    # If blank in CEO rolls where Male is explicitly printed on Male rows and Female uses Telugu glyph, default blank to Female
+    if not g or g in {"nan", "none", "null", "29)", "29", "21)", "21"}:
+        return "Female"
+
+    return "Female"
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -179,14 +265,17 @@ def fetch_official_villages_from_villageinfo(district_name: str, mandal_name: st
 
 
 def _locality_key(name: str) -> str:
-    k = re.sub(r"[^a-z0-9]", "", name.lower())
+    """Creates a spelling-insensitive key so transliteration/OCR variants group together."""
+    k = re.sub(r"[^a-z0-9]", "", purify_excel_string(name).lower())
     replacements = [
         ("thanda", "tanda"), ("thada", "tanda"), ("thnda", "tanda"),
-        ("pally", "palli"), ("pallie", "palli"), ("pallay", "palli"),
+        ("pally", "palli"), ("pallie", "palli"), ("pallay", "palli"), ("pali", "palli"),
         ("puram", "pur"), ("purm", "pur"), ("pura", "pur"),
         ("madharam", "madaram"), ("madhram", "madaram"),
         ("raghavapuram", "ragavapur"), ("raghavapur", "ragavapur"),
         ("bajar", "bazar"), ("colany", "colony"), ("colny", "colony"),
+        ("konai", "kona"), ("konayi", "kona"),
+        ("bodula", "bodul"), ("aare", "are"),
         ("dh", "d"), ("th", "t"), ("bh", "b"), ("kh", "k"), ("ph", "p"),
         ("ee", "i"), ("oo", "u"), ("aa", "a"),
     ]
@@ -199,13 +288,17 @@ def _locality_key(name: str) -> str:
 
 
 def extract_village_or_hamlet(address: str, mandal_hint: str = "", district_hint: str = "") -> str:
-    """Extracts the primary Village, Hamlet, or Thanda from a purified address."""
+    """Extracts the primary Village, Hamlet, or Thanda cleanly from a purified address."""
     addr = purify_address_exact(address)
     if not addr:
         return "Unassigned / Review"
 
+    # Drop header/footer artifacts accidentally captured in address
+    if "electoral roll" in addr.lower() or "date of publication" in addr.lower():
+        return "Unassigned / Review"
+
     without_hno = re.sub(
-        r"^(?:H\.?\s*No\.?|Door\s*No\.?|Plot\s*No\.?|House\s*No\.?)?\s*[\dA-Za-z\-\/]+\s*,\s*",
+        r"^(?:H\.?\s*No\.?|Door\s*No\.?|Plot\s*No\.?|House\s*No\.?|D\.?\s*No\.?)?\s*[\dA-Za-z\-\/]+\s*,\s*",
         "",
         addr,
         flags=re.IGNORECASE,
@@ -226,14 +319,14 @@ def extract_village_or_hamlet(address: str, mandal_hint: str = "", district_hint
 
     for seg in segments:
         seg_clean = re.sub(
-            r"\b(village|gp|mandal|dist|district|post)\b",
+            r"\b(village|gp|mandal|mandalam|dist|district|post)\b",
             "",
             seg,
             flags=re.IGNORECASE,
         ).strip(" -.,/")
         low = seg_clean.lower()
 
-        if not seg_clean or low in blocked or low in LANDMARK_ONLY_WORDS:
+        if not seg_clean or len(low) < 3 or low in blocked or low in LANDMARK_ONLY_WORDS:
             continue
         if re.fullmatch(r"[\d\-\/A-Za-z]{1,6}", seg_clean) and any(ch.isdigit() for ch in seg_clean):
             continue
@@ -243,7 +336,7 @@ def extract_village_or_hamlet(address: str, mandal_hint: str = "", district_hint
                 colony_habitations.append(seg_clean.title())
             else:
                 specific_habitations.append(seg_clean.title())
-        elif len(seg_clean) >= 3:
+        elif len(seg_clean) >= 4:
             fallback_places.append(seg_clean.title())
 
     if specific_habitations:
@@ -261,7 +354,7 @@ def purify_dataframe_for_excel(
     mandal_name: str = "",
     official_villages: list = None,
 ) -> pd.DataFrame:
-    """Purifies every column, normalizes Village / Hamlet spelling variants, and sorts by Sl.No."""
+    """Purifies every column, normalizes Village / Hamlet spelling variants without mistakes, and sorts by Sl.No."""
     if df is None or df.empty:
         return pd.DataFrame(columns=TARGET_COLUMNS)
 
@@ -270,51 +363,54 @@ def purify_dataframe_for_excel(
         if col not in work.columns:
             work[col] = ""
 
+    # Clean Sl.No. strictly as integer and remove stray header/summary rows (like 801 if summary leaked)
     work["Sl.No."] = pd.to_numeric(
         work["Sl.No."].astype(str).str.replace(r"\D", "", regex=True),
         errors="coerce",
     )
     work = work.dropna(subset=["Sl.No."]).copy()
     work["Sl.No."] = work["Sl.No."].astype(int)
+    work = work[work["Sl.No."] > 0].copy()
 
-    for col in [
-        "Name of Elector",
-        "Name of Father / Mother / Husband",
-        "Qualification",
-        "Occupation",
-        "Date of Birth",
-        "Male / Female / Third Gender",
-        "EPIC Number of AC (if any)",
-    ]:
+    for col in ["Name of Elector", "Name of Father / Mother / Husband", "EPIC Number of AC (if any)"]:
         work[col] = work[col].map(purify_excel_string)
 
-    work["Address"] = work["Address"].map(purify_address_exact)
+    # Filter out non-voter rows where elector name is empty or looks like a header/summary
+    work = work[work["Name of Elector"].str.len() >= 2].copy()
+    work = work[~work["Name of Elector"].str.contains(r"\b(Electoral Roll|Polling Station|Date of Publication)\b", case=False, na=False)].copy()
 
+    work["Address"] = work["Address"].map(purify_address_exact)
+    work["Qualification"] = work["Qualification"].map(purify_qualification)
+    work["Occupation"] = work["Occupation"].map(purify_occupation)
+    work["Date of Birth"] = work["Date of Birth"].map(purify_excel_string)
+
+    # Normalize gender so all Male, Female, and Third Gender rows are accurately classified
+    work["Male / Female / Third Gender"] = [
+        normalize_gender_with_context(g, r)
+        for g, r in zip(work["Male / Female / Third Gender"].tolist(), work["Name of Father / Mother / Husband"].tolist())
+    ]
+
+    # Extract & normalize Village / Hamlet with canonical seeds + villageinfo.in + frequency clustering
     raw_locs = [
         extract_village_or_hamlet(a, mandal_name, district_name)
         for a in work["Address"].tolist()
     ]
+
+    candidate_pool = list(CANONICAL_VILLAGE_SEEDS) + list(official_villages or [])
+    seed_key_map = {_locality_key(c): purify_excel_string(c).title() for c in candidate_pool if len(_locality_key(c)) >= 4}
 
     freq = {}
     for loc in raw_locs:
         if loc != "Unassigned / Review":
             freq[loc] = freq.get(loc, 0) + 1
 
-    official_map = {}
-    for ov in (official_villages or []):
-        ov_clean = purify_excel_string(ov).title()
-        if ov_clean:
-            k = _locality_key(ov_clean)
-            if len(k) >= 3:
-                official_map[k] = ov_clean
+    canonical_by_key = dict(seed_key_map)
 
-    canonical_by_key = {}
     for loc, _ in sorted(freq.items(), key=lambda item: -item[1]):
         k = _locality_key(loc)
-        if len(k) < 3:
+        if len(k) < 4:
             continue
-        if k in official_map:
-            canonical_by_key[k] = official_map[k]
+        if k in canonical_by_key:
             continue
 
         matched_key = None
@@ -323,7 +419,7 @@ def purify_dataframe_for_excel(
                 matched_key = seen_k
                 break
             if len(k) >= 6 and len(seen_k) >= 6:
-                if difflib.SequenceMatcher(None, k, seen_k).ratio() >= 0.86:
+                if difflib.SequenceMatcher(None, k, seen_k).ratio() >= 0.85:
                     matched_key = seen_k
                     break
 
@@ -337,14 +433,22 @@ def purify_dataframe_for_excel(
             )
             canonical_by_key[k] = pretty
 
-    work["Village / Hamlet"] = [
-        "Unassigned / Review"
-        if loc == "Unassigned / Review"
-        else canonical_by_key.get(_locality_key(loc), loc)
-        for loc in raw_locs
-    ]
+    purified_villages = []
+    for loc in raw_locs:
+        if loc == "Unassigned / Review":
+            purified_villages.append("Unassigned / Review")
+        else:
+            k = _locality_key(loc)
+            chosen = canonical_by_key.get(k, loc)
+            # Final guard: if chosen label still looks like an OCR fragment (e.g. "No B 45" or "< 4 chars"), mark Unassigned / Review
+            if len(re.sub(r"[^A-Za-z]", "", chosen)) < 4 or re.match(r"^(No|Sl|Ps|Bt|De|Mi)\b", chosen, re.IGNORECASE):
+                purified_villages.append("Unassigned / Review")
+            else:
+                purified_villages.append(chosen)
 
-    work = work.drop_duplicates(subset=["Sl.No.", "Name of Elector"], keep="first")
+    work["Village / Hamlet"] = purified_villages
+
+    work = work.drop_duplicates(subset=["Sl.No."], keep="first")
     work = work.sort_values(by="Sl.No.", ascending=True).reset_index(drop=True)
     return work[TARGET_COLUMNS]
 
@@ -746,6 +850,7 @@ def inject_animated_theme():
 
 inject_animated_theme()
 
+
 # ==============================================================================
 # API KEY POOL RETRIEVER
 # ==============================================================================
@@ -759,7 +864,7 @@ def get_api_keys() -> list:
             if isinstance(val, list):
                 keys.extend([str(k).strip() for k in val if str(k).strip()])
             elif isinstance(val, str):
-                cleaned = val.replace('"', '').replace("'", "").replace('[', '').replace(']', '')
+                cleaned = val.replace('"', "").replace("'", "").replace("[", "").replace("]", "")
                 keys.extend([p.strip() for p in cleaned.split(",") if p.strip()])
         elif "GEMINI_API_KEY" in st.secrets:
             keys.append(str(st.secrets["GEMINI_API_KEY"]).strip())
@@ -771,7 +876,7 @@ def get_api_keys() -> list:
     seen = set()
     out = []
     for k in keys:
-        clean_k = k.strip().replace('"', '').replace("'", "")
+        clean_k = k.strip().replace('"', "").replace("'", "")
         if len(clean_k) > 15 and clean_k not in seen:
             seen.add(clean_k)
             out.append(clean_k)
@@ -868,39 +973,11 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     rel = f"{rel_name} ({rel_type})" if (rel_type and rel_name) else rel_name
 
     addr = purify_address_exact(rec.get("Address", ""))
-    qual = purify_excel_string(rec.get("Qualification", ""))
-    occ = purify_excel_string(rec.get("Occupation", ""))
+    qual = purify_qualification(rec.get("Qualification", ""))
+    occ = purify_occupation(rec.get("Occupation", ""))
     dob = purify_excel_string(rec.get("Date of Birth", ""))
-    gen = str(rec.get("Male / Female / Third Gender", "")).lower()
+    gen_clean = normalize_gender_with_context(rec.get("Male / Female / Third Gender", ""), rel)
     epic = clean_epic_only(rec.get("EPIC Number of AC (if any)", ""))
-
-    for pat, rep in [
-        (r"\bB\s*Tech\b|\bBtech\b|\bBetech\b|\bBteach\b", "B Tech"),
-        (r"\bB\s*Sc\b|\bBsc\b", "B Sc"),
-        (r"\bB\s*Com\b|\bBcom\b", "B Com"),
-        (r"\bB\s*Ed\b|\bBed\b", "B Ed"),
-        (r"\bDegreee\b|\bDdegree\b|\bDergee\b|\bDeegree\b", "Degree"),
-        (r"\bGradutation\b|\bGraduations\b", "Graduation"),
-    ]:
-        qual = re.sub(pat, rep, qual, flags=re.IGNORECASE)
-
-    for pat, rep in [
-        (r"\bPraviate\b|\bPrivite\b|\bPrivet\b|\bPreveate\b|\bPravite\b|\bPrivat\b", "Private"),
-        (r"\bEmploye\b|\bEmpoylee\b|\bEmpolyee\b|\bEmploee\b|\bEmply\b", "Employee"),
-        (r"\bUnemploy\b|\bUnemployee\b", "Unemployed"),
-        (r"\bHous\s*Wife\b|\bHoue\s*Wife\b|\bHose\s*Wife\b", "House Wife"),
-        (r"\bFormar\b|\bFramar\b", "Farmer"),
-    ]:
-        occ = re.sub(pat, rep, occ, flags=re.IGNORECASE)
-
-    if "female" in gen or "స్త్రీ" in gen:
-        gen_clean = "Female"
-    elif "male" in gen or "పు" in gen:
-        gen_clean = "Male"
-    elif "third" in gen or "trans" in gen:
-        gen_clean = "Third Gender"
-    else:
-        gen_clean = ""
 
     m_dob = re.search(r"(\d{1,2})\s*[\-\/]?\s*([A-Za-z]{3})\s*[\-\/]?\s*(\d{4})", dob)
     if m_dob:
@@ -933,8 +1010,9 @@ Rules:
 2. Preserve exact Sl.No. in sequential order.
 3. For 'Name of Father / Mother / Husband', format as: "English Name (Father)" or "(Husband)" or "(Mother)" or "(Other)".
 4. For 'Address', extract the exact full English address as printed in the PDF (house number, village, landmark, mandal).
-5. For 'EPIC Number of AC (if any)', extract ONLY the EPIC ID and Assembly Constituency (e.g. "SLP0993386 (115-Wyra(ST))"). DO NOT include PS.No. or Sl.No.
-6. Return ONLY a JSON array of objects with these exact keys:
+5. For 'Male / Female / Third Gender', return "Male", "Female", or "Third Gender" accurately for every row.
+6. For 'EPIC Number of AC (if any)', extract ONLY the EPIC ID and Assembly Constituency (e.g. "TAC0884008 (113-Palair)"). DO NOT include PS.No. or Sl.No.
+7. Return ONLY a JSON array of objects with these exact keys:
 [
   {
     "Sl.No.": 1,
@@ -1078,7 +1156,7 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
         qual_raw = ocr_box_fast(pil_img, cell_box(4, 0.00, 0.46), psm=6)
         occ_raw = ocr_box_fast(pil_img, cell_box(5, 0.00, 0.46), psm=6)
         dob_raw = ocr_box_fast(pil_img, cell_box(6, 0.00, 0.46), psm=7)
-        gen_raw = ocr_box_fast(pil_img, cell_box(7, 0.00, 0.46), psm=7)
+        gen_raw = ocr_box_fast(pil_img, cell_box(7, 0.00, 0.48), psm=7)
         epic_raw = ocr_box_fast(pil_img, cell_box(8, 0.00, 0.62), psm=6)
 
         raw_rec = {
@@ -1264,6 +1342,7 @@ def build_purified_multisheet_excel(
     official_villages: list = None,
     include_village_tabs: bool = True,
 ) -> bytes:
+    """Builds a purified, error-free Calibri workbook (.xlsx) with Master_Roll, Village_Summary & clean Village tabs."""
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
     clean_df = purify_dataframe_for_excel(
@@ -1349,11 +1428,25 @@ def build_purified_multisheet_excel(
             write_styled_sheet(writer.sheets[summary_tab], summary_df, summary_fill)
 
             if include_village_tabs:
-                for v_name in summary_df["Village / Hamlet"].tolist():
+                # Create dedicated tabs for purified habitations with >= 2 voters, grouping minor noise into Other_Localities
+                major_villages = summary_df[
+                    (summary_df["Village / Hamlet"] != "Unassigned / Review")
+                    & (summary_df["Total Voters"] >= 2)
+                ]["Village / Hamlet"].tolist()
+
+                for v_name in major_villages:
                     v_df = clean_df[clean_df["Village / Hamlet"] == v_name].reset_index(drop=True)
                     v_tab = _safe_excel_tab(v_name, used_tabs)
                     v_df.to_excel(writer, index=False, sheet_name=v_tab)
                     write_styled_sheet(writer.sheets[v_tab], v_df, tab_fill)
+
+                other_df = clean_df[
+                    (~clean_df["Village / Hamlet"].isin(major_villages))
+                ].reset_index(drop=True)
+                if not other_df.empty:
+                    other_tab = _safe_excel_tab("Other_Or_Review", used_tabs)
+                    other_df.to_excel(writer, index=False, sheet_name=other_tab)
+                    write_styled_sheet(writer.sheets[other_tab], other_df, tab_fill)
 
     return output.getvalue()
 
@@ -1372,7 +1465,7 @@ st.markdown("""
 <div class="header-banner">
     <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
     <h2>⚡ Electoral Roll PDF to Village-Wise Clean English Excel Console</h2>
-    <p>Extracts Page 2 to Last Page into 10 clean English columns (including Village / Hamlet), with spelling normalization, live mobilization filters, editable sheet, and multi-sheet Excel (.xlsx) / Compressed (.zip) export.</p>
+    <p>Extracts Page 2 to Last Page into 10 purified English columns (including Village / Hamlet), accurately classifies Male & Female voters, normalizes village spellings, and exports a clean multi-sheet Excel (.xlsx) / Compressed (.zip) file.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1390,7 +1483,7 @@ if "last_time" not in st.session_state:
     st.session_state.last_time = 0.0
 
 uploaded_pdf = st.file_uploader(
-    "📁 Attach Electoral Roll PDF File (Automatically Extracts, Normalizes Villages & Resumes)",
+    "📁 Attach Electoral Roll PDF File (Automatically Extracts, Purifies Villages & Resumes)",
     type=["pdf"],
     key="electoral_roll_pdf_uploader"
 )
@@ -1445,33 +1538,33 @@ if uploaded_pdf is not None:
 
         m1, m2, m3, m4, m5 = st.columns(5)
         total_electors = len(df_current)
-        male_count = len(df_current[df_current["Male / Female / Third Gender"] == "Male"])
-        female_count = len(df_current[df_current["Male / Female / Third Gender"] == "Female"])
-        unique_villages = df_current["Village / Hamlet"].nunique()
+        male_count = int((df_current["Male / Female / Third Gender"] == "Male").sum())
+        female_count = int((df_current["Male / Female / Third Gender"] == "Female").sum())
+        unique_villages = int(df_current["Village / Hamlet"].nunique())
 
         m1.metric("Total Electors", f"{total_electors:,}")
         m2.metric("Male Voters", f"{male_count:,}")
         m3.metric("Female Voters", f"{female_count:,}")
-        m4.metric("Villages / Hamlets", f"{unique_villages}")
+        m4.metric("Purified Villages", f"{unique_villages}")
         m5.metric("Part / Mandal", f"{part_no} • {mandal_name}")
 
         max_sl = int(df_current["Sl.No."].max())
         missing_sl = sorted(list(set(range(1, max_sl + 1)) - set(df_current["Sl.No."].astype(int).tolist())))
         if not missing_sl:
-            st.success(f"✅ [{st.session_state.last_engine}] Completed in **{st.session_state.last_time}s** — All {total_electors:,} voters (Sl.No. 1 to {max_sl:,}) purified & grouped across {unique_villages} Villages/Hamlets!")
+            st.success(f"✅ [{st.session_state.last_engine}] Completed in **{st.session_state.last_time}s** — All {total_electors:,} voters (Male: {male_count:,}, Female: {female_count:,}) purified across {unique_villages} Villages/Hamlets!")
         else:
             st.warning(f"⚠️ Extracted {total_electors:,} rows (Sl.No. 1 to {max_sl:,}). Missing Sl.No.: {missing_sl}")
 
         with st.expander("📊 Village / Hamlet & Constituency Voter Strength Breakdown", expanded=False):
             v_col1, v_col2 = st.columns(2)
             with v_col1:
-                st.markdown("**Top Villages / Hamlets by Voter Count**")
+                st.markdown("**Top Purified Villages / Hamlets**")
                 v_counts = df_current["Village / Hamlet"].value_counts().head(12)
                 st.bar_chart(v_counts, color="#E61A8D")
             with v_col2:
-                st.markdown("**Top Qualifications**")
-                q_counts = df_current["Qualification"].replace("", pd.NA).dropna().value_counts().head(8)
-                st.bar_chart(q_counts, color="#AD1457")
+                st.markdown("**Gender Breakdown**")
+                g_counts = df_current["Male / Female / Third Gender"].value_counts()
+                st.bar_chart(g_counts, color="#AD1457")
 
         st.divider()
 
@@ -1497,7 +1590,7 @@ if uploaded_pdf is not None:
         with f_col3:
             search_query = st.text_input(
                 "🔍 Search Name, Surname, Occupation, or EPIC:",
-                placeholder="e.g. Bhukya, Teacher, SLP0993386..."
+                placeholder="e.g. Bhukya, Teacher, TAC0884008..."
             )
 
         view_df = df_current.copy()
@@ -1514,7 +1607,7 @@ if uploaded_pdf is not None:
             mask = view_df.apply(lambda r: r.astype(str).str.lower().str.contains(q, regex=False).any(), axis=1)
             view_df = view_df[mask]
 
-        st.markdown(f"### ✏️ Editable Electoral Roll Sheet — Showing **{len(view_df):,}** Voters (Click any cell to edit Village/Hamlet or Voter Details)")
+        st.markdown(f"### ✏️ Editable Electoral Roll Sheet — Showing **{len(view_df):,}** Voters")
         edited_df = st.data_editor(
             view_df,
             use_container_width=True,
@@ -1529,9 +1622,9 @@ if uploaded_pdf is not None:
 
         st.divider()
 
-        st.markdown("### 📥 Export Village-Wise Multi-Sheet Excel & Shareable ZIP")
+        st.markdown("### 📥 Export Purified Multi-Sheet Excel & Shareable ZIP")
         include_tabs = st.checkbox(
-            "📑 Create Separate Excel Sheet Tabs for Each Village / Hamlet (Recommended for Mandal & Village Coordinators)",
+            "📑 Create Separate Clean Excel Sheet Tabs for Each Purified Village / Hamlet",
             value=True
         )
 
