@@ -74,7 +74,7 @@ MLC_DISTRICTS_AND_MANDALS = {
         "maripeda", "narsimhulapet", "nellikudur", "seerole"
     ],
     "jangaon": [
-        "bachannapet", "chilpur", "devaruppula", "jangaon", "kod指定", "kodakandla",
+        "bachannapet", "chilpur", "devaruppula", "jangaon", "kodakandla",
         "lingalaghanpur", "narmetta", "palakurthi", "raghunathpally", "station ghanpur",
         "tharigoppula", "zaffergadh"
     ],
@@ -107,27 +107,69 @@ MLC_DISTRICTS_AND_MANDALS = {
     ]
 }
 
-ALL_KNOWN_MANDALS_AND_DISTRICTS = set(MLC_DISTRICTS_AND_MANDALS.keys())
+ADMIN_NOISE_WORDS = set(MLC_DISTRICTS_AND_MANDALS.keys()) | {
+    "khammam urban", "khammam rural", "enkur", "kallur", "raghunathapalem",
+    "telangana", "india", "mandal", "district", "dist"
+}
 for _m_list in MLC_DISTRICTS_AND_MANDALS.values():
-    ALL_KNOWN_MANDALS_AND_DISTRICTS.update(_m_list)
+    ADMIN_NOISE_WORDS.update(_m_list)
+
+LANDMARK_ONLY_WORDS = {
+    "main road", "road", "street", "veedi", "bazar", "bazaar", "village",
+    "gp", "post", "near", "opp", "opposite", "beside", "behind", "school",
+    "temple", "ward", "hno", "no"
+}
+
+HABITATION_PATTERN = re.compile(
+    r"\b(thanda|tanda|gudem|palli|pally|puram|peta|pet|wada|vada|nagar|colony|banjara|banjar|kunta|giri|cherla|palem|padu)\b",
+    re.IGNORECASE,
+)
+
+
+def purify_excel_string(val) -> str:
+    """Removes Telugu script, control characters, stray border pipes, and excess whitespace."""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    s = str(val)
+    s = re.sub(r"[\u0C00-\u0C7F]+", " ", s)
+    s = re.sub(r"[\x00-\x1F\x7F]+", " ", s)
+    s = re.sub(r"[^\x20-\x7E]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def purify_address_exact(raw_address: str) -> str:
+    """Purifies an address string while preserving house numbers, slashes, commas, and place names."""
+    s = purify_excel_string(raw_address)
+    if not s:
+        return ""
+    s = re.sub(r"^[\|\[\]\{\}\~\`]+|[\|\[\]\{\}\~\`]+$", "", s).strip()
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"\s*/\s*", "/", s)
+    s = re.sub(r"\s*-\s*", "-", s)
+    s = re.sub(r",\s*,+", ", ", s)
+    s = re.sub(r"\s+", " ", s).strip(" ,;-")
+    return s
+
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def fetch_official_villages_from_villageinfo(district_name: str, mandal_name: str) -> list:
     """Fetches official revenue village names for the detected District & Mandal from villageinfo.in."""
-    if not district_name or not mandal_name or district_name == "N/A" or mandal_name == "N/A":
+    d_clean = purify_excel_string(district_name)
+    m_clean = purify_excel_string(mandal_name)
+    if not d_clean or not m_clean or d_clean == "N/A" or m_clean == "N/A":
         return []
-    dist_slug = re.sub(r'[^a-z0-9]+', '-', district_name.strip().lower()).strip('-')
-    mandal_slug = re.sub(r'[^a-z0-9]+', '-', mandal_name.strip().lower()).strip('-')
+    dist_slug = re.sub(r"[^a-z0-9]+", "-", d_clean.lower()).strip("-")
+    mandal_slug = re.sub(r"[^a-z0-9]+", "-", m_clean.lower()).strip("-")
     url = f"https://villageinfo.in/telangana/{dist_slug}/{mandal_slug}.html"
     try:
         resp = requests.get(url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
         if resp.status_code == 200:
-            # Extract village links matching /telangana/<dist>/<mandal>/<village>.html
-            pattern = rf'/telangana/{re.escape(dist_slug)}/{re.escape(mandal_slug)}/([a-z0-9\-]+)\.html'
+            pattern = rf"/telangana/{re.escape(dist_slug)}/{re.escape(mandal_slug)}/([a-z0-9\-]+)\.html"
             slugs = set(re.findall(pattern, resp.text, flags=re.IGNORECASE))
             villages = []
             for s in slugs:
-                v_title = " ".join(w.capitalize() for w in s.split('-'))
+                v_title = " ".join(w.capitalize() for w in s.split("-"))
                 if len(v_title) >= 3:
                     villages.append(v_title)
             return sorted(list(set(villages)))
@@ -135,148 +177,177 @@ def fetch_official_villages_from_villageinfo(district_name: str, mandal_name: st
         pass
     return []
 
-def phonetic_skeleton(name: str) -> str:
-    """Normalizes Telugu-English transliteration variants (e.g., Yerraboduthanda vs Errabodu Thanda, Kesupally vs Kesupalli)."""
-    s = re.sub(r'[^a-z0-9]', '', name.lower())
-    # Normalize common Telugu-to-English spelling variations
-    s = s.replace('thanda', 'tanda').replace('thada', 'tanda').replace('thnda', 'tanda')
-    s = s.replace('pally', 'palli').replace('pallie', 'palli').replace('pallay', 'palli')
-    s = s.replace('puram', 'pur').replace('purm', 'pur').replace('pura', 'pur')
-    s = s.replace('madharam', 'madaram').replace('madhram', 'madaram')
-    s = s.replace('raghavapuram', 'ragavapur').replace('raghavapur', 'ragavapur')
-    s = s.replace('bajar', 'bazar').replace('colany', 'colony').replace('colny', 'colony')
-    s = s.replace('dh', 'd').replace('th', 't').replace('bh', 'b').replace('kh', 'k').replace('ph', 'p')
-    s = s.replace('ee', 'i').replace('oo', 'u').replace('aa', 'a')
-    if s.startswith('ye'):
-        s = 'e' + s[2:]
-    s = re.sub(r'(.)\1+', r'\1', s)
-    return s
 
-def extract_raw_locality_from_address(address: str, mandal_hint: str = "", district_hint: str = "") -> str:
-    """Extracts the primary Village, Thanda, Hamlet, or Colony from a CEO Telangana address string."""
-    if not address:
+def _locality_key(name: str) -> str:
+    k = re.sub(r"[^a-z0-9]", "", name.lower())
+    replacements = [
+        ("thanda", "tanda"), ("thada", "tanda"), ("thnda", "tanda"),
+        ("pally", "palli"), ("pallie", "palli"), ("pallay", "palli"),
+        ("puram", "pur"), ("purm", "pur"), ("pura", "pur"),
+        ("madharam", "madaram"), ("madhram", "madaram"),
+        ("raghavapuram", "ragavapur"), ("raghavapur", "ragavapur"),
+        ("bajar", "bazar"), ("colany", "colony"), ("colny", "colony"),
+        ("dh", "d"), ("th", "t"), ("bh", "b"), ("kh", "k"), ("ph", "p"),
+        ("ee", "i"), ("oo", "u"), ("aa", "a"),
+    ]
+    for old, new in replacements:
+        k = k.replace(old, new)
+    if k.startswith("ye"):
+        k = "e" + k[2:]
+    k = re.sub(r"(.)\1+", r"\1", k)
+    return k
+
+
+def extract_village_or_hamlet(address: str, mandal_hint: str = "", district_hint: str = "") -> str:
+    """Extracts the primary Village, Hamlet, or Thanda from a purified address."""
+    addr = purify_address_exact(address)
+    if not addr:
         return "Unassigned / Review"
 
-    # Remove leading house numbers (e.g. "1-16,", "H.No 3-89,", "4-83/4,", "8-32/K,")
-    cleaned = re.sub(
-        r'^(?:H\.?\s*No\.?|Door\s*No\.?|Plot\s*No\.?|House\s*No\.?)?\s*[\dA-Za-z\-\/]+\s*,\s*',
-        '',
-        address.strip(),
-        flags=re.IGNORECASE
+    without_hno = re.sub(
+        r"^(?:H\.?\s*No\.?|Door\s*No\.?|Plot\s*No\.?|House\s*No\.?)?\s*[\dA-Za-z\-\/]+\s*,\s*",
+        "",
+        addr,
+        flags=re.IGNORECASE,
     )
-    parts = [p.strip() for p in cleaned.split(',') if p.strip()]
-    if not parts:
+    segments = [seg.strip(" -.,/") for seg in without_hno.split(",") if seg.strip(" -.,/")]
+    if not segments:
         return "Unassigned / Review"
 
-    ignore_admin = set(ALL_KNOWN_MANDALS_AND_DISTRICTS)
-    if mandal_hint and mandal_hint != "N/A":
-        ignore_admin.add(mandal_hint.strip().lower())
-    if district_hint and district_hint != "N/A":
-        ignore_admin.add(district_hint.strip().lower())
+    blocked = set(ADMIN_NOISE_WORDS)
+    for hint in (mandal_hint, district_hint):
+        clean_h = purify_excel_string(hint).lower()
+        if clean_h and clean_h != "n/a":
+            blocked.add(clean_h)
 
-    generic_words = {
-        'main road', 'street', 'bazar', 'bazaar', 'village', 'gp', 'post',
-        'mandal', 'district', 'dist', 'telangana', 'india', 'near', 'opp', 'opposite'
-    }
+    specific_habitations = []
+    colony_habitations = []
+    fallback_places = []
 
-    # Priority 1: Any segment containing a strong habitation/hamlet suffix
-    habitation_suffixes = re.compile(
-        r'\b(thanda|tanda|gudem|palli|pally|puram|peta|pet|wada|vada|nagar|colony|banjara|banjar|kunta|giri|cherla|palem|padu)\b',
-        re.IGNORECASE
-    )
-    # Prefer specific hamlet/thanda over generic "Sc Colony" if both exist
-    specific_habitats = []
-    colony_habitats = []
-    for p in parts:
-        p_clean = re.sub(r'\b(village|gp|mandal|dist|district|post|enkur|enkoor|khammam)\b', '', p, flags=re.IGNORECASE).strip(" -.,")
-        if not p_clean or p_clean.lower() in ignore_admin or p_clean.lower() in generic_words:
+    for seg in segments:
+        seg_clean = re.sub(
+            r"\b(village|gp|mandal|dist|district|post)\b",
+            "",
+            seg,
+            flags=re.IGNORECASE,
+        ).strip(" -.,/")
+        low = seg_clean.lower()
+
+        if not seg_clean or low in blocked or low in LANDMARK_ONLY_WORDS:
             continue
-        if re.fullmatch(r'[\d\-\/A-Za-z]{1,6}', p_clean) and any(c.isdigit() for c in p_clean):
+        if re.fullmatch(r"[\d\-\/A-Za-z]{1,6}", seg_clean) and any(ch.isdigit() for ch in seg_clean):
             continue
-        if habitation_suffixes.search(p_clean):
-            if re.search(r'\b(colony|ward)\b', p_clean, re.IGNORECASE):
-                colony_habitats.append(p_clean)
+
+        if HABITATION_PATTERN.search(seg_clean):
+            if re.search(r"\b(colony|ward)\b", seg_clean, re.IGNORECASE):
+                colony_habitations.append(seg_clean.title())
             else:
-                specific_habitats.append(p_clean)
+                specific_habitations.append(seg_clean.title())
+        elif len(seg_clean) >= 3:
+            fallback_places.append(seg_clean.title())
 
-    if specific_habitats:
-        return specific_habitats[0].title()
-
-    # Priority 2: First non-mandal, non-district meaningful place segment
-    for p in parts:
-        p_clean = re.sub(r'\b(village|gp|mandal|dist|district|post)\b', '', p, flags=re.IGNORECASE).strip(" -.,")
-        if not p_clean or p_clean.lower() in ignore_admin or p_clean.lower() in generic_words:
-            continue
-        if re.fullmatch(r'[\d\-\/A-Za-z]{1,6}', p_clean) and any(c.isdigit() for c in p_clean):
-            continue
-        if len(p_clean) >= 3:
-            return p_clean.title()
-
-    if colony_habitats:
-        return colony_habitats[0].title()
-
+    if specific_habitations:
+        return specific_habitations[0]
+    if fallback_places:
+        return fallback_places[0]
+    if colony_habitations:
+        return colony_habitations[0]
     return "Unassigned / Review"
 
-def assign_normalized_villages(df: pd.DataFrame, district_name: str = "", mandal_name: str = "") -> pd.DataFrame:
-    """Normalizes spelling variants across the whole DataFrame and maps to official villageinfo.in names where matched."""
-    if df.empty:
-        return df
 
-    official_villages = fetch_official_villages_from_villageinfo(district_name, mandal_name)
-    official_skel_map = {phonetic_skeleton(v): v for v in official_villages if len(phonetic_skeleton(v)) >= 4}
+def purify_dataframe_for_excel(
+    df: pd.DataFrame,
+    district_name: str = "",
+    mandal_name: str = "",
+    official_villages: list = None,
+) -> pd.DataFrame:
+    """Purifies every column, normalizes Village / Hamlet spelling variants, and sorts by Sl.No."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=TARGET_COLUMNS)
 
-    raw_localities = [
-        extract_raw_locality_from_address(addr, mandal_name, district_name)
-        for addr in df["Address"].astype(str).tolist()
+    work = df.copy()
+    for col in TARGET_COLUMNS:
+        if col not in work.columns:
+            work[col] = ""
+
+    work["Sl.No."] = pd.to_numeric(
+        work["Sl.No."].astype(str).str.replace(r"\D", "", regex=True),
+        errors="coerce",
+    )
+    work = work.dropna(subset=["Sl.No."]).copy()
+    work["Sl.No."] = work["Sl.No."].astype(int)
+
+    for col in [
+        "Name of Elector",
+        "Name of Father / Mother / Husband",
+        "Qualification",
+        "Occupation",
+        "Date of Birth",
+        "Male / Female / Third Gender",
+        "EPIC Number of AC (if any)",
+    ]:
+        work[col] = work[col].map(purify_excel_string)
+
+    work["Address"] = work["Address"].map(purify_address_exact)
+
+    raw_locs = [
+        extract_village_or_hamlet(a, mandal_name, district_name)
+        for a in work["Address"].tolist()
     ]
 
-    # Count frequency of each raw locality to pick the cleanest canonical spelling
     freq = {}
-    for loc in raw_localities:
+    for loc in raw_locs:
         if loc != "Unassigned / Review":
             freq[loc] = freq.get(loc, 0) + 1
 
-    # Cluster variants by phonetic skeleton
-    skel_to_canonical = {}
-    for loc, count in sorted(freq.items(), key=lambda x: -x[1]):
-        sk = phonetic_skeleton(loc)
-        if not sk or len(sk) < 3:
+    official_map = {}
+    for ov in (official_villages or []):
+        ov_clean = purify_excel_string(ov).title()
+        if ov_clean:
+            k = _locality_key(ov_clean)
+            if len(k) >= 3:
+                official_map[k] = ov_clean
+
+    canonical_by_key = {}
+    for loc, _ in sorted(freq.items(), key=lambda item: -item[1]):
+        k = _locality_key(loc)
+        if len(k) < 3:
+            continue
+        if k in official_map:
+            canonical_by_key[k] = official_map[k]
             continue
 
-        # 1. Check exact phonetic match against official villageinfo.in revenue villages
-        if sk in official_skel_map:
-            skel_to_canonical[sk] = official_skel_map[sk]
-            continue
-
-        # 2. Check close phonetic match against already-seen canonical clusters
-        matched_sk = None
-        for existing_sk in skel_to_canonical:
-            if sk == existing_sk:
-                matched_sk = existing_sk
+        matched_key = None
+        for seen_k in canonical_by_key:
+            if k == seen_k:
+                matched_key = seen_k
                 break
-            if len(sk) >= 6 and len(existing_sk) >= 6:
-                ratio = difflib.SequenceMatcher(None, sk, existing_sk).ratio()
-                if ratio >= 0.86:
-                    matched_sk = existing_sk
+            if len(k) >= 6 and len(seen_k) >= 6:
+                if difflib.SequenceMatcher(None, k, seen_k).ratio() >= 0.86:
+                    matched_key = seen_k
                     break
 
-        if matched_sk:
-            skel_to_canonical[sk] = skel_to_canonical[matched_sk]
+        if matched_key:
+            canonical_by_key[k] = canonical_by_key[matched_key]
         else:
-            # Clean title formatting (e.g., "Yerraboduthanda" -> "Yerrabodu Thanda")
-            pretty = re.sub(r'([a-z])(Thanda|Tanda|Gudem|Puram|Peta|Nagar|Colony)\b', r'\1 \2', loc)
-            skel_to_canonical[sk] = pretty
+            pretty = re.sub(
+                r"([a-z])(Thanda|Tanda|Gudem|Puram|Peta|Nagar|Colony)\b",
+                r"\1 \2",
+                loc,
+            )
+            canonical_by_key[k] = pretty
 
-    normalized_col = []
-    for loc in raw_localities:
-        if loc == "Unassigned / Review":
-            normalized_col.append(loc)
-        else:
-            sk = phonetic_skeleton(loc)
-            normalized_col.append(skel_to_canonical.get(sk, loc))
+    work["Village / Hamlet"] = [
+        "Unassigned / Review"
+        if loc == "Unassigned / Review"
+        else canonical_by_key.get(_locality_key(loc), loc)
+        for loc in raw_locs
+    ]
 
-    df["Village / Hamlet"] = normalized_col
-    return df
+    work = work.drop_duplicates(subset=["Sl.No.", "Name of Elector"], keep="first")
+    work = work.sort_values(by="Sl.No.", ascending=True).reset_index(drop=True)
+    return work[TARGET_COLUMNS]
+
 
 # ==============================================================================
 # PERSISTENT SQLITE CHECKPOINT STORE (PREVENTS RESTARTING FROM PAGE 2)
@@ -307,7 +378,6 @@ def init_checkpoint_db():
             PRIMARY KEY (file_sig, sl_no)
         )
     """)
-    # Migrate older schema if village_hamlet column wasn't present
     cur.execute("PRAGMA table_info(extracted_voters)")
     cols = {row[1] for row in cur.fetchall()}
     if "village_hamlet" not in cols:
@@ -315,7 +385,9 @@ def init_checkpoint_db():
     conn.commit()
     conn.close()
 
+
 init_checkpoint_db()
+
 
 def get_completed_pages(file_sig: str) -> set:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -324,6 +396,7 @@ def get_completed_pages(file_sig: str) -> set:
     pages = {int(row[0]) for row in cur.fetchall()}
     conn.close()
     return pages
+
 
 def save_page_checkpoint(file_sig: str, page_num_1indexed: int, rows: list):
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -353,6 +426,7 @@ def save_page_checkpoint(file_sig: str, page_num_1indexed: int, rows: list):
     conn.commit()
     conn.close()
 
+
 def load_checkpoint_df(file_sig: str) -> pd.DataFrame:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     df = pd.read_sql_query("""
@@ -376,12 +450,14 @@ def load_checkpoint_df(file_sig: str) -> pd.DataFrame:
         df["Sl.No."] = df["Sl.No."].astype(int)
     return df
 
+
 def clear_checkpoint_for_file(file_sig: str):
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.execute("DELETE FROM done_pages WHERE file_sig = ?", (file_sig,))
     conn.execute("DELETE FROM extracted_voters WHERE file_sig = ?", (file_sig,))
     conn.commit()
     conn.close()
+
 
 # ==============================================================================
 # ULTRA-LIGHT PERSISTENT BACKGROUND + ANIMATED CRYSTAL-GLASS THEME
@@ -418,6 +494,7 @@ def get_background_css() -> str:
     return """
         background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
     """
+
 
 def inject_animated_theme():
     bg_css = get_background_css()
@@ -666,6 +743,7 @@ def inject_animated_theme():
     </div>
     """, unsafe_allow_html=True)
 
+
 inject_animated_theme()
 
 # ==============================================================================
@@ -699,46 +777,17 @@ def get_api_keys() -> list:
             out.append(clean_k)
     return out
 
+
 # ==============================================================================
-# EXACT PDF ADDRESS PURIFICATION & COLUMN SANITIZATION
+# FIELD SANITIZATION
 # ==============================================================================
-def purify_pdf_address(raw_text: str) -> str:
-    if not raw_text:
-        return ""
-    txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
-    txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
-
-    cleaned_lines = []
-    for line in txt.split('\n'):
-        line = re.sub(r'^[\|\[\]\{\}\\]+|[\|\[\]\{\}\\]+$', '', line).strip()
-        if not line:
-            continue
-        tokens = []
-        for tok in line.split():
-            tok_clean = re.sub(r'^[\|\[\]\{\}]+|[\|\[\]\{\}]+$', '', tok)
-            if not tok_clean or tok_clean in ['|', ']', '[', '{', '}', '~', '`']:
-                continue
-            if re.fullmatch(r'[a-z]{2,4}', tok_clean) and tok_clean not in [
-                'and', 'of', 'in', 'at', 'to', 'no', 'st', 'rd', 'nd', 'th',
-                'near', 'opp', 'road', 'main', 'post', 'dist', 'ward', 'gp', 'hno', 'bc', 'sc', 'oc', 'vtc'
-            ]:
-                continue
-            tokens.append(tok_clean)
-        if tokens:
-            cleaned_lines.append(" ".join(tokens))
-
-    addr = re.sub(r'\s+', ' ', " ".join(cleaned_lines)).strip()
-    addr = re.sub(r'\s*,\s*', ', ', addr)
-    addr = re.sub(r',+', ',', addr).strip(' ,')
-    return addr
-
 def clean_epic_only(raw_val: str) -> str:
-    if not raw_val:
+    txt = purify_excel_string(raw_val)
+    if not txt:
         return ""
-    txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_val))
-    txt = re.split(r'\b(?:PS|SI|Sl)\.?\s*No\.?', txt, flags=re.IGNORECASE)[0]
+    txt = re.split(r"\b(?:PS|SI|Sl)\.?\s*No\.?", txt, flags=re.IGNORECASE)[0]
 
-    epic_m = re.search(r'\b([A-Za-z]{3}\d{7})\b', txt)
+    epic_m = re.search(r"\b([A-Za-z]{3}\d{7})\b", txt)
     epic_no = epic_m.group(1).upper() if epic_m else ""
     if epic_no.startswith("RON"):
         epic_no = "RQN" + epic_no[3:]
@@ -746,9 +795,9 @@ def clean_epic_only(raw_val: str) -> str:
         epic_no = "SLP" + epic_no[3:]
 
     ac_name = ""
-    ac_m = re.search(r'(\d{2,3}\s*-\s*[A-Za-z\(\)]+)', txt)
+    ac_m = re.search(r"(\d{2,3}\s*-\s*[A-Za-z\(\)]+)", txt)
     if ac_m:
-        ac_name = re.sub(r'\s+', '', ac_m.group(1)).replace('(SCq)', '(SC)').replace('(SCO)', '(SC)')
+        ac_name = re.sub(r"\s+", "", ac_m.group(1)).replace("(SCq)", "(SC)").replace("(SCO)", "(SC)")
     elif "wyra" in txt.lower():
         ac_name = "115-Wyra(ST)"
     elif "madhira" in txt.lower():
@@ -764,54 +813,43 @@ def clean_epic_only(raw_val: str) -> str:
         return f"{epic_no} ({ac_name})"
     return epic_no or ac_name
 
+
 def filter_pure_english_name(raw_text: str) -> str:
-    if not raw_text:
+    txt = purify_excel_string(raw_text)
+    if not txt:
         return ""
-    txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
-    txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
 
     valid_lines = []
-    for line in txt.split('\n'):
-        line = re.sub(r'^[\|\[\]\{\}\/\\\-\.\,\:]+|[\|\[\]\{\}\/\\]+$', '', line).strip()
+    for line in txt.split("\n"):
+        line = re.sub(r"^[\|\[\]\{\}\/\\\-\.\,\:]+|[\|\[\]\{\}\/\\]+$", "", line).strip()
         if not line:
             continue
         clean_words = []
         for w in line.split():
-            w_clean = re.sub(r'^[^\w]+|[^\w\.]+$', '', w)
+            w_clean = re.sub(r"^[^\w]+|[^\w\.]+$", "", w)
             if not w_clean:
                 continue
-            if not re.match(r'^[A-Z][a-zA-Z\.]*$', w_clean):
+            if not re.match(r"^[A-Z][a-zA-Z\.]*$", w_clean):
                 continue
-            if len(w_clean) == 1 and w_clean not in ['B', 'K', 'M', 'N', 'P', 'R', 'S', 'V']:
+            if len(w_clean) == 1 and w_clean not in ["B", "K", "M", "N", "P", "R", "S", "V"]:
                 continue
             if w_clean.lower() in [
-                'colony', 'bazar', 'street', 'road', 'main', 'village', 'thanda',
-                'hno', 'sc', 'st', 'bc', 'oc', 'str', 'col', 'baz', 'pur', 'cc', 'ba', 'pu', 'hn'
+                "colony", "bazar", "street", "road", "main", "village", "thanda",
+                "hno", "sc", "st", "bc", "oc", "str", "col", "baz", "pur", "cc", "ba", "pu", "hn"
             ]:
                 continue
             clean_words.append(w_clean)
         if clean_words:
             valid_lines.append(" ".join(clean_words))
 
-    return re.sub(r'\s+', ' ', " ".join(valid_lines)).strip()
+    return re.sub(r"\s+", " ", " ".join(valid_lines)).strip()
 
-def filter_clean_field(raw_text: str) -> str:
-    if not raw_text:
-        return ""
-    txt = re.sub(r'[\u0C00-\u0C7F]+', ' ', str(raw_text))
-    txt = re.sub(r'[^\x20-\x7E\n]', ' ', txt)
-    lines = [
-        re.sub(r'^[\|\[\]\{\}\/\\]+|[\|\[\]\{\}\/\\]+$', '', l).strip()
-        for l in txt.split('\n')
-        if l.strip()
-    ]
-    return re.sub(r'\s+', ' ', " ".join(lines)).strip()
 
 def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     if forced_sl is not None:
         sl_num = int(forced_sl)
     else:
-        sl_digits = re.sub(r'\D', '', str(rec.get("Sl.No.", "")))
+        sl_digits = re.sub(r"\D", "", str(rec.get("Sl.No.", "")))
         if not sl_digits:
             return None
         sl_num = int(sl_digits)
@@ -822,36 +860,36 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
 
     rel_raw = str(rec.get("Name of Father / Mother / Husband", ""))
     rel_type = ""
-    m_rel = re.search(r'\b(Father|Mother|Husband|Wife|Other)\b', rel_raw, re.IGNORECASE)
+    m_rel = re.search(r"\b(Father|Mother|Husband|Wife|Other)\b", rel_raw, re.IGNORECASE)
     if m_rel:
         rel_type = m_rel.group(1).capitalize()
-        rel_raw = re.sub(r'\b(Father|Mother|Husband|Wife|Other)\b', '', rel_raw, flags=re.IGNORECASE)
+        rel_raw = re.sub(r"\b(Father|Mother|Husband|Wife|Other)\b", "", rel_raw, flags=re.IGNORECASE)
     rel_name = filter_pure_english_name(rel_raw)
     rel = f"{rel_name} ({rel_type})" if (rel_type and rel_name) else rel_name
 
-    addr = purify_pdf_address(rec.get("Address", ""))
-    qual = filter_clean_field(rec.get("Qualification", ""))
-    occ = filter_clean_field(rec.get("Occupation", ""))
-    dob = filter_clean_field(rec.get("Date of Birth", ""))
+    addr = purify_address_exact(rec.get("Address", ""))
+    qual = purify_excel_string(rec.get("Qualification", ""))
+    occ = purify_excel_string(rec.get("Occupation", ""))
+    dob = purify_excel_string(rec.get("Date of Birth", ""))
     gen = str(rec.get("Male / Female / Third Gender", "")).lower()
     epic = clean_epic_only(rec.get("EPIC Number of AC (if any)", ""))
 
     for pat, rep in [
-        (r'\bB\s*Tech\b|\bBtech\b|\bBetech\b|\bBteach\b', 'B Tech'),
-        (r'\bB\s*Sc\b|\bBsc\b', 'B Sc'),
-        (r'\bB\s*Com\b|\bBcom\b', 'B Com'),
-        (r'\bB\s*Ed\b|\bBed\b', 'B Ed'),
-        (r'\bDegreee\b|\bDdegree\b|\bDergee\b|\bDeegree\b', 'Degree'),
-        (r'\bGradutation\b|\bGraduations\b', 'Graduation'),
+        (r"\bB\s*Tech\b|\bBtech\b|\bBetech\b|\bBteach\b", "B Tech"),
+        (r"\bB\s*Sc\b|\bBsc\b", "B Sc"),
+        (r"\bB\s*Com\b|\bBcom\b", "B Com"),
+        (r"\bB\s*Ed\b|\bBed\b", "B Ed"),
+        (r"\bDegreee\b|\bDdegree\b|\bDergee\b|\bDeegree\b", "Degree"),
+        (r"\bGradutation\b|\bGraduations\b", "Graduation"),
     ]:
         qual = re.sub(pat, rep, qual, flags=re.IGNORECASE)
 
     for pat, rep in [
-        (r'\bPraviate\b|\bPrivite\b|\bPrivet\b|\bPreveate\b|\bPravite\b|\bPrivat\b', 'Private'),
-        (r'\bEmploye\b|\bEmpoylee\b|\bEmpolyee\b|\bEmploee\b|\bEmply\b', 'Employee'),
-        (r'\bUnemploy\b|\bUnemployee\b', 'Unemployed'),
-        (r'\bHous\s*Wife\b|\bHoue\s*Wife\b|\bHose\s*Wife\b', 'House Wife'),
-        (r'\bFormar\b|\bFramar\b', 'Farmer'),
+        (r"\bPraviate\b|\bPrivite\b|\bPrivet\b|\bPreveate\b|\bPravite\b|\bPrivat\b", "Private"),
+        (r"\bEmploye\b|\bEmpoylee\b|\bEmpolyee\b|\bEmploee\b|\bEmply\b", "Employee"),
+        (r"\bUnemploy\b|\bUnemployee\b", "Unemployed"),
+        (r"\bHous\s*Wife\b|\bHoue\s*Wife\b|\bHose\s*Wife\b", "House Wife"),
+        (r"\bFormar\b|\bFramar\b", "Farmer"),
     ]:
         occ = re.sub(pat, rep, occ, flags=re.IGNORECASE)
 
@@ -864,7 +902,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
     else:
         gen_clean = ""
 
-    m_dob = re.search(r'(\d{1,2})\s*[\-\/]?\s*([A-Za-z]{3})\s*[\-\/]?\s*(\d{4})', dob)
+    m_dob = re.search(r"(\d{1,2})\s*[\-\/]?\s*([A-Za-z]{3})\s*[\-\/]?\s*(\d{4})", dob)
     if m_dob:
         dob = f"{m_dob.group(1).zfill(2)}-{m_dob.group(2).capitalize()}-{m_dob.group(3)}"
 
@@ -880,6 +918,7 @@ def sanitize_record(rec: dict, forced_sl: int = None) -> dict:
         "Male / Female / Third Gender": gen_clean,
         "EPIC Number of AC (if any)": epic
     }
+
 
 # ==============================================================================
 # ENGINE 1: GEMINI VISION
@@ -936,7 +975,7 @@ Rules:
                 res = requests.post(url, headers=headers, json=payload, timeout=30)
                 if res.status_code == 200:
                     raw_txt = res.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    m = re.search(r'(\[[\s\S]*\])', raw_txt)
+                    m = re.search(r"(\[[\s\S]*\])", raw_txt)
                     arr = json.loads(m.group(1)) if m else json.loads(raw_txt)
                     cleaned_rows = []
                     for item in arr:
@@ -955,6 +994,7 @@ Rules:
                 continue
 
     return [], last_err
+
 
 # ==============================================================================
 # ENGINE 2: FAST & INDEX-SAFE STREAMING COLUMN OCR
@@ -981,6 +1021,7 @@ def detect_outer_table_numpy(gray_np: np.ndarray):
 
     return x_left, y_top, x_right, y_bot
 
+
 def ocr_box_fast(pil_img: Image.Image, box: tuple, psm: int = 6) -> str:
     crop = pil_img.crop(box)
     hist = crop.histogram()
@@ -990,6 +1031,7 @@ def ocr_box_fast(pil_img: Image.Image, box: tuple, psm: int = 6) -> str:
     padded = ImageOps.expand(crop, border=5, fill=255)
     enhanced = ImageEnhance.Contrast(padded).enhance(2.1)
     return pytesseract.image_to_string(enhanced, lang="eng", config=f"--oem 1 --psm {psm}").strip()
+
 
 def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> list:
     pix = page.get_pixmap(dpi=120, colorspace=fitz.csGRAY)
@@ -1059,6 +1101,7 @@ def extract_single_page_streaming(page: fitz.Page, page_num_1indexed: int) -> li
     fitz.TOOLS.store_shrink(100)
     return records
 
+
 # ==============================================================================
 # CHECKPOINTED RESUMABLE ORCHESTRATOR
 # ==============================================================================
@@ -1091,15 +1134,15 @@ def run_resumable_extraction(uploaded_file_obj, file_sig: str, progress_bar, sta
                 del p1_img, pix1
                 fitz.TOOLS.store_shrink(100)
 
-            part_m = re.search(r'Part\s*No\.?\s*[:\-]?\s*(\d+)', p1_text, re.IGNORECASE)
+            part_m = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d+)", p1_text, re.IGNORECASE)
             if part_m:
                 part_info["Part No"] = part_m.group(1)
-            mandal_m = re.search(r'Mandal\(s\)\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
+            mandal_m = re.search(r"Mandal\(s\)\s*[:\-]?\s*([A-Za-z\s]+)", p1_text, re.IGNORECASE)
             if mandal_m:
-                part_info["Mandal"] = mandal_m.group(1).strip().split('\n')[0]
-            dist_m = re.search(r'District\s*[:\-]?\s*([A-Za-z\s]+)', p1_text, re.IGNORECASE)
+                part_info["Mandal"] = mandal_m.group(1).strip().split("\n")[0]
+            dist_m = re.search(r"District\s*[:\-]?\s*([A-Za-z\s]+)", p1_text, re.IGNORECASE)
             if dist_m:
-                part_info["District"] = dist_m.group(1).strip().split('\n')[0]
+                part_info["District"] = dist_m.group(1).strip().split("\n")[0]
             st.session_state["part_meta"] = part_info
         except Exception:
             pass
@@ -1196,29 +1239,46 @@ def run_resumable_extraction(uploaded_file_obj, file_sig: str, progress_bar, sta
 
     return load_checkpoint_df(file_sig), part_info, engine_used, round(time.time() - t_start, 1), still_has_more
 
+
 # ==============================================================================
-# MULTI-SHEET EXCEL GENERATOR (MASTER ROLL + VILLAGE SUMMARY + VILLAGE TABS)
+# PURIFIED MULTI-SHEET EXCEL & COMPRESSED ZIP BUILDERS
 # ==============================================================================
-def sanitize_sheet_name(raw_name: str, used_names: set) -> str:
-    """Creates a valid, unique <= 31-character Excel sheet tab name."""
-    cleaned = re.sub(r'[\\\/\?\*\[\]\:]', ' ', str(raw_name)).strip()
-    cleaned = re.sub(r'\s+', ' ', cleaned)
-    if not cleaned:
-        cleaned = "Other_Habitation"
-    base = cleaned[:28]
+def _safe_excel_tab(title: str, used_tabs: set) -> str:
+    clean = re.sub(r"[\\\/\?\*\[\]\:]", " ", purify_excel_string(title))
+    clean = re.sub(r"\s+", " ", clean).strip() or "Locality"
+    base = clean[:28]
     candidate = base
-    counter = 2
-    while candidate.lower() in used_names:
-        suffix = f"_{counter}"
+    idx = 2
+    while candidate.lower() in used_tabs:
+        suffix = f"_{idx}"
         candidate = f"{base[:31 - len(suffix)]}{suffix}"
-        counter += 1
-    used_names.add(candidate.lower())
+        idx += 1
+    used_tabs.add(candidate.lower())
     return candidate
 
-def style_worksheet(ws, df_sheet: pd.DataFrame, header_hex: str = "AD1457"):
+
+def build_purified_multisheet_excel(
+    df: pd.DataFrame,
+    district_name: str = "",
+    mandal_name: str = "",
+    official_villages: list = None,
+    include_village_tabs: bool = True,
+) -> bytes:
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
-    header_fill = PatternFill(start_color=header_hex, end_color=header_hex, fill_type="solid")
+    clean_df = purify_dataframe_for_excel(
+        df,
+        district_name=district_name,
+        mandal_name=mandal_name,
+        official_villages=official_villages,
+    )
+
+    output = io.BytesIO()
+    used_tabs = set()
+
+    header_fill = PatternFill(start_color="AD1457", end_color="AD1457", fill_type="solid")
+    summary_fill = PatternFill(start_color="880E4F", end_color="880E4F", fill_type="solid")
+    tab_fill = PatternFill(start_color="C2185B", end_color="C2185B", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
     cell_font = Font(name="Calibri", size=11, bold=False, color="1E293B")
     zebra_fill = PatternFill(start_color="FFF5F8", end_color="FFF5F8", fill_type="solid")
@@ -1226,88 +1286,84 @@ def style_worksheet(ws, df_sheet: pd.DataFrame, header_hex: str = "AD1457"):
         left=Side(style="thin", color="E2E8F0"),
         right=Side(style="thin", color="E2E8F0"),
         top=Side(style="thin", color="E2E8F0"),
-        bottom=Side(style="thin", color="E2E8F0")
+        bottom=Side(style="thin", color="E2E8F0"),
     )
 
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = ws.dimensions
+    def write_styled_sheet(ws, sheet_df: pd.DataFrame, fill):
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        ws.row_dimensions[1].height = 28
 
-    for col_idx, col_name in enumerate(df_sheet.columns, 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = thin_border
+        for c_idx, col_name in enumerate(sheet_df.columns, 1):
+            hdr = ws.cell(row=1, column=c_idx, value=col_name)
+            hdr.fill = fill
+            hdr.font = header_font
+            hdr.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            hdr.border = thin_border
 
-        max_len = max(
-            df_sheet[col_name].astype(str).map(len).max() if not df_sheet.empty else 12,
-            len(str(col_name))
-        )
-        ws.column_dimensions[cell.column_letter].width = min(max_len + 5, 46)
-
-    ws.row_dimensions[1].height = 28
-
-    for r_idx in range(2, len(df_sheet) + 2):
-        ws.row_dimensions[r_idx].height = 22
-        for c_idx in range(1, len(df_sheet.columns) + 1):
-            c = ws.cell(row=r_idx, column=c_idx)
-            c.font = cell_font
-            c.border = thin_border
-            c.alignment = Alignment(
-                horizontal="center" if c_idx in [1, 8, 9] else "left",
-                vertical="center"
+            max_len = max(
+                sheet_df[col_name].astype(str).map(len).max() if not sheet_df.empty else 12,
+                len(str(col_name)),
             )
-            if r_idx % 2 == 0:
-                c.fill = zebra_fill
+            ws.column_dimensions[hdr.column_letter].width = min(max_len + 5, 48)
 
-def build_multisheet_excel_bytes(df: pd.DataFrame, include_village_tabs: bool = True) -> bytes:
-    output = io.BytesIO()
-    used_tab_names = set()
+        for r_idx in range(2, len(sheet_df) + 2):
+            ws.row_dimensions[r_idx].height = 22
+            row_vals = sheet_df.iloc[r_idx - 2].tolist()
+            for c_idx, val in enumerate(row_vals, 1):
+                cell = ws.cell(row=r_idx, column=c_idx, value=val)
+                cell.font = cell_font
+                cell.border = thin_border
+                cell.alignment = Alignment(
+                    horizontal="center" if c_idx in [1, 8, 9] else "left",
+                    vertical="center",
+                )
+                if r_idx % 2 == 0:
+                    cell.fill = zebra_fill
 
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        # Sheet 1: Master Electoral Roll
-        df.to_excel(writer, index=False, sheet_name="Master_Roll")
-        used_tab_names.add("master_roll")
-        style_worksheet(writer.sheets["Master_Roll"], df, header_hex="AD1457")
+        master_tab = _safe_excel_tab("Master_Roll", used_tabs)
+        clean_df.to_excel(writer, index=False, sheet_name=master_tab)
+        write_styled_sheet(writer.sheets[master_tab], clean_df, header_fill)
 
-        # Sheet 2: Village / Hamlet Summary Breakdown
-        if "Village / Hamlet" in df.columns and not df.empty:
+        if not clean_df.empty:
             summary_rows = []
-            grouped = df.groupby("Village / Hamlet", dropna=False)
-            for v_name, grp in grouped:
-                male_cnt = int((grp["Male / Female / Third Gender"] == "Male").sum())
-                female_cnt = int((grp["Male / Female / Third Gender"] == "Female").sum())
-                other_cnt = int((grp["Male / Female / Third Gender"] == "Third Gender").sum())
+            for v_name, grp in clean_df.groupby("Village / Hamlet", dropna=False):
                 summary_rows.append({
                     "Village / Hamlet": v_name,
-                    "Total Voters": len(grp),
-                    "Male Voters": male_cnt,
-                    "Female Voters": female_cnt,
-                    "Third Gender": other_cnt,
-                    "Sl.No. Range": f"{int(grp['Sl.No.'].min())} - {int(grp['Sl.No.'].max())}"
+                    "Total Voters": int(len(grp)),
+                    "Male Voters": int((grp["Male / Female / Third Gender"] == "Male").sum()),
+                    "Female Voters": int((grp["Male / Female / Third Gender"] == "Female").sum()),
+                    "Third Gender": int((grp["Male / Female / Third Gender"] == "Third Gender").sum()),
+                    "Sl.No. Range": f"{int(grp['Sl.No.'].min())} - {int(grp['Sl.No.'].max())}",
                 })
-            summary_df = pd.DataFrame(summary_rows).sort_values(by="Total Voters", ascending=False).reset_index(drop=True)
+            summary_df = (
+                pd.DataFrame(summary_rows)
+                .sort_values(by="Total Voters", ascending=False)
+                .reset_index(drop=True)
+            )
             summary_df.insert(0, "S.No.", range(1, len(summary_df) + 1))
 
-            summary_df.to_excel(writer, index=False, sheet_name="Village_Summary")
-            used_tab_names.add("village_summary")
-            style_worksheet(writer.sheets["Village_Summary"], summary_df, header_hex="880E4F")
+            summary_tab = _safe_excel_tab("Village_Summary", used_tabs)
+            summary_df.to_excel(writer, index=False, sheet_name=summary_tab)
+            write_styled_sheet(writer.sheets[summary_tab], summary_df, summary_fill)
 
-            # Individual Tabs per Village / Hamlet (sorted by voter count descending)
             if include_village_tabs:
                 for v_name in summary_df["Village / Hamlet"].tolist():
-                    v_df = df[df["Village / Hamlet"] == v_name].sort_values(by="Sl.No.").reset_index(drop=True)
-                    tab_title = sanitize_sheet_name(v_name, used_tab_names)
-                    v_df.to_excel(writer, index=False, sheet_name=tab_title)
-                    style_worksheet(writer.sheets[tab_title], v_df, header_hex="C2185B")
+                    v_df = clean_df[clean_df["Village / Hamlet"] == v_name].reset_index(drop=True)
+                    v_tab = _safe_excel_tab(v_name, used_tabs)
+                    v_df.to_excel(writer, index=False, sheet_name=v_tab)
+                    write_styled_sheet(writer.sheets[v_tab], v_df, tab_fill)
 
     return output.getvalue()
 
+
 def build_zip_bytes(excel_bytes: bytes, excel_filename: str) -> bytes:
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.writestr(excel_filename, excel_bytes)
-    return zip_buffer.getvalue()
+    return buf.getvalue()
+
 
 # ==============================================================================
 # MAIN APPLICATION UI
@@ -1316,7 +1372,7 @@ st.markdown("""
 <div class="header-banner">
     <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
     <h2>⚡ Electoral Roll PDF to Village-Wise Clean English Excel Console</h2>
-    <p>Extracts Page 2 to Last Page with automatic Village / Hamlet classification, spelling normalization, live mobilization filters, and multi-sheet Excel (.xlsx) / Compressed (.zip) export.</p>
+    <p>Extracts Page 2 to Last Page into 10 clean English columns (including Village / Hamlet), with spelling normalization, live mobilization filters, editable sheet, and multi-sheet Excel (.xlsx) / Compressed (.zip) export.</p>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1372,15 +1428,20 @@ if uploaded_pdf is not None:
         if still_more:
             st.rerun()
 
-    df_current = load_checkpoint_df(file_sig)
-    if not df_current.empty:
+    raw_df = load_checkpoint_df(file_sig)
+    if not raw_df.empty:
         meta = st.session_state.part_meta
         dist_name = meta.get("District", "N/A")
         mandal_name = meta.get("Mandal", "N/A")
         part_no = meta.get("Part No", "N/A")
 
-        # Apply Village/Hamlet Extraction + Canonical Spelling Normalization
-        df_current = assign_normalized_villages(df_current, dist_name, mandal_name)
+        official_villages = fetch_official_villages_from_villageinfo(dist_name, mandal_name)
+        df_current = purify_dataframe_for_excel(
+            raw_df,
+            district_name=dist_name,
+            mandal_name=mandal_name,
+            official_villages=official_villages,
+        )
 
         m1, m2, m3, m4, m5 = st.columns(5)
         total_electors = len(df_current)
@@ -1397,7 +1458,7 @@ if uploaded_pdf is not None:
         max_sl = int(df_current["Sl.No."].max())
         missing_sl = sorted(list(set(range(1, max_sl + 1)) - set(df_current["Sl.No."].astype(int).tolist())))
         if not missing_sl:
-            st.success(f"✅ [{st.session_state.last_engine}] Completed in **{st.session_state.last_time}s** — All {total_electors:,} voters (Sl.No. 1 to {max_sl:,}) extracted & grouped across {unique_villages} Villages/Hamlets!")
+            st.success(f"✅ [{st.session_state.last_engine}] Completed in **{st.session_state.last_time}s** — All {total_electors:,} voters (Sl.No. 1 to {max_sl:,}) purified & grouped across {unique_villages} Villages/Hamlets!")
         else:
             st.warning(f"⚠️ Extracted {total_electors:,} rows (Sl.No. 1 to {max_sl:,}). Missing Sl.No.: {missing_sl}")
 
@@ -1414,9 +1475,6 @@ if uploaded_pdf is not None:
 
         st.divider()
 
-        # ======================================================================
-        # MULTI-DIMENSIONAL MOBILIZATION FILTER CONTROLS
-        # ======================================================================
         st.markdown("### 🎯 Village / Hamlet & Mobilization Filter Controls")
         f_col1, f_col2, f_col3 = st.columns([1.4, 1.0, 1.4])
 
@@ -1471,9 +1529,6 @@ if uploaded_pdf is not None:
 
         st.divider()
 
-        # ======================================================================
-        # MULTI-SHEET EXCEL & FILTERED EXPORT CONTROLS
-        # ======================================================================
         st.markdown("### 📥 Export Village-Wise Multi-Sheet Excel & Shareable ZIP")
         include_tabs = st.checkbox(
             "📑 Create Separate Excel Sheet Tabs for Each Village / Hamlet (Recommended for Mandal & Village Coordinators)",
@@ -1482,20 +1537,26 @@ if uploaded_pdf is not None:
 
         base_name = uploaded_pdf.name.rsplit(".", 1)[0] if uploaded_pdf else f"Electoral_Roll_Part_{part_no}"
         if selected_village_clean != "All":
-            safe_v_tag = re.sub(r'[^A-Za-z0-9]+', '_', selected_village_clean).strip('_')
+            safe_v_tag = re.sub(r"[^A-Za-z0-9]+", "_", selected_village_clean).strip("_")
             base_name = f"{base_name}_{safe_v_tag}"
 
         timestamp_tag = datetime.now().strftime("%Y%m%d_%H%M")
-        excel_filename = f"{base_name}_VillageWise_{timestamp_tag}.xlsx"
+        excel_filename = f"{base_name}_Purified_{timestamp_tag}.xlsx"
         zip_filename = f"{base_name}_Compressed_{timestamp_tag}.zip"
 
-        excel_data = build_multisheet_excel_bytes(edited_df, include_village_tabs=include_tabs)
+        excel_data = build_purified_multisheet_excel(
+            edited_df,
+            district_name=dist_name,
+            mandal_name=mandal_name,
+            official_villages=official_villages,
+            include_village_tabs=include_tabs,
+        )
         zip_data = build_zip_bytes(excel_data, excel_filename)
 
         dl_col1, dl_col2, dl_col3 = st.columns([1.3, 1.2, 1])
         with dl_col1:
             st.download_button(
-                label=f"📗 Download Multi-Sheet Excel (.xlsx) — {len(edited_df):,} Rows",
+                label=f"📗 Download Purified Excel (.xlsx) — {len(edited_df):,} Rows",
                 data=excel_data,
                 file_name=excel_filename,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
