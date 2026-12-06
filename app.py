@@ -20,6 +20,7 @@ import re
 import tempfile
 import difflib
 import zipfile
+import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -60,6 +61,49 @@ OUT_COLS = [
     "Male / Female / Third Gender",
     "EPIC Number of AC (if any)",
 ]
+
+# All 21 official Mandals of Khammam District (longest / multi-word checked first)
+KHAMMAM_DISTRICT_MANDALS = [
+    "Khammam Rural",
+    "Khammam Urban",
+    "Bonakal",
+    "Chinthakani",
+    "Enkoor",
+    "Kalluru",
+    "Kamepalli",
+    "Konijerla",
+    "Kusumanchi",
+    "Madhira",
+    "Mudigonda",
+    "Nelakondapalli",
+    "Penuballi",
+    "Raghunadhapalem",
+    "Sathupalli",
+    "Singareni",
+    "Thallada",
+    "Tirumalayapalem",
+    "Vemsoor",
+    "Wyra",
+    "Yerrupalem",
+]
+
+MANDAL_VARIANT_MAP = {
+    "khammamrural": "Khammam Rural",
+    "khammamrura": "Khammam Rural",
+    "khammamurban": "Khammam Urban",
+    "kallur": "Kalluru",
+    "kalluru": "Kalluru",
+    "raghunathapalem": "Raghunadhapalem",
+    "raghunadhaplem": "Raghunadhapalem",
+    "raghunadhapalm": "Raghunadhapalem",
+    "nelakondapally": "Nelakondapalli",
+    "nelakondapalli": "Nelakondapalli",
+    "nelakodapally": "Nelakondapalli",
+    "enkoor": "Enkoor",
+    "enkur": "Enkoor",
+    "thirumalayapalem": "Tirumalayapalem",
+    "tirumalayaplem": "Tirumalayapalem",
+}
 
 DEFAULT_ALIASES = ""  # Optional shortcuts, one per line: wrong spelling = Right Village
 
@@ -154,6 +198,8 @@ NOT_NAME_START = re.compile(
 # PERSISTENT BACKGROUND & ANIMATED STYLING
 # =====================================================================================
 def get_background_css() -> str:
+    import base64 as _b64
+
     cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
     if not os.path.exists(cached_jpg):
         for candidate in [
@@ -174,7 +220,7 @@ def get_background_css() -> str:
 
     if os.path.exists(cached_jpg):
         with open(cached_jpg, "rb") as f:
-            b64_bg = base64.b64encode(f.read()).decode("utf-8")
+            b64_bg = _b64.b64encode(f.read()).decode("utf-8")
         return f"""
             background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
             background-size: cover !important;
@@ -231,10 +277,6 @@ def inject_theme():
         @keyframes shimmerSweep {{
             0% {{ background-position: -200% center; }}
             100% {{ background-position: 200% center; }}
-        }}
-        @keyframes pulseGlow {{
-            0%, 100% {{ transform: scale(1); opacity: 0.9; }}
-            50% {{ transform: scale(1.08); opacity: 1; }}
         }}
         .header-banner {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
@@ -444,7 +486,10 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
 
 
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
-    """Extracts Mandal name and Part No. from Page 1 of the PDF; falls back to filename if needed."""
+    """
+    Extracts Mandal name and Part No. from Page 1 of the PDF without mistaking a
+    school or polling center name (e.g. 'Zilla Parishad High School') for the Mandal.
+    """
     mandal, part = "", ""
     base = os.path.splitext(filename)[0]
     p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})$", base, re.IGNORECASE)
@@ -452,38 +497,42 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        pil_p1 = convert_from_path(pdf_path, dpi=180, first_page=1, last_page=1)[0]
+        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1)[0]
         txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
+        flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
-        m_line = re.search(
-            r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
-            txt_p1,
-            re.IGNORECASE,
-        )
-        if m_line:
-            cand = m_line.group(1).split("\n")[0]
-            cand = re.split(
-                r"\b(?:Revenue|Division|District|Part|Date|Page|Assembly|Polling)\b",
-                cand,
-                flags=re.IGNORECASE,
-            )[0]
-            cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
-            cand = re.sub(r"\s+", " ", cand).strip().title()
-            if len(cand) >= 2 and cand.lower() not in {"s", "of", "the", "khammam"}:
-                mandal = cand
+        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
+            if re.search(r"\b" + re.escape(m_canon.lower()) + r"\b", flat_lower):
+                mandal = m_canon
+                break
 
         if not mandal:
-            ps_line = re.search(r"\b\d{2,4}\s*[-–]\s*([A-Za-z][A-Za-z\s]{2,35})", txt_p1)
-            if ps_line:
-                cand = ps_line.group(1).split("\n")[0]
+            compact_lower = re.sub(r"[^a-z]", "", flat_lower)
+            for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
+                if var_key in compact_lower:
+                    mandal = m_canon
+                    break
+
+        if not mandal:
+            m_line = re.search(
+                r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
+                txt_p1,
+                re.IGNORECASE,
+            )
+            if m_line:
+                cand = m_line.group(1).split("\n")[0]
                 cand = re.split(
-                    r"\b(?:Zilla|Parishad|High|School|Govt|Room|Mandal|District)\b",
+                    r"\b(?:Revenue|Division|District|Part|Date|Page|Assembly|Polling|Zilla|Parishad|High|School)\b",
                     cand,
                     flags=re.IGNORECASE,
                 )[0]
                 cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
                 cand = re.sub(r"\s+", " ", cand).strip().title()
-                if len(cand) >= 3:
+                if (
+                    len(cand) >= 3
+                    and cand.lower() not in {"s", "of", "the", "khammam"}
+                    and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
+                ):
                     mandal = cand
 
         part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", txt_p1, re.IGNORECASE)
@@ -696,15 +745,17 @@ def parse_relation(rel_names, rel_labels):
 
 
 def parse_gender(lines, relation):
-    for t in lines or []:
-        for w in t.split():
-            g = closest(w, ["Male", "Female", "Third"], 0.7)
-            if g:
-                return ("Third Gender" if g == "Third" else g), ""
-    if relation == "Husband":
-        return "Female", "gender inferred from relation"
+    txt = " ".join(lines or []).strip()
+    low = txt.lower()
+    if "third" in low or "trans" in low:
+        return "Third Gender", ""
+    for w in re.findall(r"[A-Za-z]+", low):
+        if w in {"male", "mal", "ale"} or closest(w, ["Male"], 0.78):
+            return "Male", ""
+        if w in {"female", "fem", "emale"} or closest(w, ["Female"], 0.75):
+            return "Female", ""
     if relation == "Wife":
-        return "Male", "gender inferred from relation"
+        return "Male", ""
     return "Female", ""
 
 
@@ -1042,7 +1093,6 @@ def village_summary(master):
 
 
 def render_voter_graphics(master: pd.DataFrame, summ: pd.DataFrame):
-    """Renders transparent-background Plotly visuals and optional 3D PyDeck columns."""
     if master.empty:
         return
 
@@ -1107,7 +1157,6 @@ def render_voter_graphics(master: pd.DataFrame, summ: pd.DataFrame):
 
     if HAS_PYDECK and not summ.empty:
         with st.expander("🧊 3D Village Voter Density View (PyDeck)", expanded=False):
-            # Arrange villages in a clean grid around Khammam coordinates for 3D column inspection
             top_3d = summ.head(25).copy()
             coords = []
             for idx in range(len(top_3d)):
