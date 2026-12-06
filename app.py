@@ -2,12 +2,13 @@
 Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
 -----------------------------------------------------------------------
 Lightweight, direct extraction & purification pipeline:
-  1. Read Page 1 with PyMuPDF + OCR to auto-detect Mandal & Part No. (editable)
-  2. Render pages directly via PyMuPDF (fitz) — no poppler dependency required
-  3. Detect table grid lines with OpenCV -> OCR each cell's English block cleanly
-  4. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
+  1. Enable persistent background image + clean card styling
+  2. Read Page 1 to auto-detect Mandal & Part No. (editable)
+  3. Render pages via PyMuPDF (fitz) with safe fallback
+  4. Detect table grid lines with OpenCV -> OCR each cell's English block cleanly
+  5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
      Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
-  5. Normalize villages & hamlets and export clean Excel (.xlsx) / ZIP (.zip)
+  6. Normalize villages & hamlets and export clean Excel (.xlsx) / ZIP (.zip)
 """
 import io
 import os
@@ -17,18 +18,25 @@ import re
 import tempfile
 import difflib
 import zipfile
+import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import cv2
-import fitz  # PyMuPDF
 import numpy as np
 import pandas as pd
 import pytesseract
 from pytesseract import Output
 from PIL import Image
 import streamlit as st
+
+try:
+    import fitz  # PyMuPDF
+    HAS_FITZ = True
+except ImportError:
+    fitz = None
+    HAS_FITZ = False
 
 # =====================================================================================
 # 0. CONSTANTS & CANONICAL VOCABULARIES
@@ -178,6 +186,60 @@ NOT_NAME_START = re.compile(
 
 
 # =====================================================================================
+# BACKGROUND IMAGE & CLEAN CARD STYLING
+# =====================================================================================
+def get_background_css() -> str:
+    import base64 as _b64
+
+    cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
+    if not os.path.exists(cached_jpg):
+        for candidate in [
+            "MLC Graduates console background.png",
+            "MLC Graduates console background.jpg",
+            "brs_banner_bg.png",
+            "1984448.png",
+            "background.png",
+        ]:
+            if os.path.exists(candidate):
+                try:
+                    with Image.open(candidate) as im:
+                        rgb = im.convert("RGB")
+                        rgb.thumbnail((1440, 810), Image.Resampling.LANCZOS)
+                        rgb.save(cached_jpg, format="JPEG", quality=80, optimize=True)
+                except Exception:
+                    pass
+                break
+
+    if os.path.exists(cached_jpg):
+        with open(cached_jpg, "rb") as f:
+            b64_bg = _b64.b64encode(f.read()).decode("utf-8")
+        return (
+            f'background-image: url("data:image/jpeg;base64,{b64_bg}") !important;'
+            "background-size: cover !important;"
+            "background-position: center center !important;"
+            "background-repeat: no-repeat !important;"
+            "background-attachment: fixed !important;"
+        )
+    return "background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;"
+
+
+def inject_background_style():
+    bg_css = get_background_css()
+    st.markdown(
+        "<style>"
+        ".stApp {" + bg_css + "}"
+        "[data-testid='stAppViewContainer'], [data-testid='stMain'], section.main {background: transparent !important;}"
+        "header[data-testid='stHeader'] {background: transparent !important;}"
+        ".main .block-container, [data-testid='stMainBlockContainer'] {max-width: 980px !important; padding-top: 1.8rem !important; padding-bottom: 4.5rem !important;}"
+        "[data-testid='stFileUploader'], [data-testid='stExpander'], div[data-testid='stMetric'], [data-testid='stDataFrame'] {"
+        "background: rgba(255, 255, 255, 0.92) !important; border-radius: 12px !important;}"
+        ".credit-footer {text-align: center; font-weight: 700; margin-top: 24px; padding: 8px 14px; background: rgba(255, 255, 255, 0.88); border-radius: 10px;}"
+        "</style>",
+        unsafe_allow_html=True,
+    )
+
+
+# =====================================================================================
 # 1. TEXT NORMALISATION & PAGE-1 MANDAL / PART EXTRACTION
 # =====================================================================================
 def norm_key(s: str) -> str:
@@ -251,11 +313,24 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
     return out
 
 
-def _render_page_bgr(doc: fitz.Document, page_no_1indexed: int, dpi: int) -> np.ndarray:
-    page = doc[page_no_1indexed - 1]
-    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
-    return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+def get_pdf_page_count(pdf_path: str) -> int:
+    if HAS_FITZ:
+        with fitz.open(pdf_path) as doc:
+            return len(doc)
+    from pdf2image import pdfinfo_from_path
+    return int(pdfinfo_from_path(pdf_path)["Pages"])
+
+
+def render_page_bgr_safe(pdf_path: str, page_no_1indexed: int, dpi: int) -> np.ndarray:
+    if HAS_FITZ:
+        with fitz.open(pdf_path) as doc:
+            page = doc[page_no_1indexed - 1]
+            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    from pdf2image import convert_from_path
+    pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no_1indexed, last_page=page_no_1indexed)[0]
+    return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
 
 
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
@@ -267,50 +342,51 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        doc = fitz.open(pdf_path)
-        if len(doc) > 0:
-            native_txt = doc[0].get_text() or ""
-            img_p1 = _render_page_bgr(doc, 1, 180)
-            ocr_txt = pytesseract.image_to_string(img_p1, lang="eng", config="--psm 6")
-            combined = f"{native_txt}\n{ocr_txt}"
-            norm_txt = re.sub(r"[^a-z0-9]+", " ", combined.lower())
-            norm_txt = re.sub(r"\s+", " ", norm_txt).strip()
+        native_txt = ""
+        if HAS_FITZ:
+            with fitz.open(pdf_path) as doc:
+                if len(doc) > 0:
+                    native_txt = doc[0].get_text() or ""
+        img_p1 = render_page_bgr_safe(pdf_path, 1, 180)
+        ocr_txt = pytesseract.image_to_string(img_p1, lang="eng", config="--psm 6")
+        combined = f"{native_txt}\n{ocr_txt}"
+        norm_txt = re.sub(r"[^a-z0-9]+", " ", combined.lower())
+        norm_txt = re.sub(r"\s+", " ", norm_txt).strip()
 
-            for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=lambda x: (-len(x.split()), -len(x))):
-                m_norm = re.sub(r"[^a-z0-9]+", " ", m_canon.lower()).strip()
-                if re.search(r"\b" + re.escape(m_norm) + r"\b", norm_txt):
+        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=lambda x: (-len(x.split()), -len(x))):
+            m_norm = re.sub(r"[^a-z0-9]+", " ", m_canon.lower()).strip()
+            if re.search(r"\b" + re.escape(m_norm) + r"\b", norm_txt):
+                mandal = m_canon
+                break
+
+        if not mandal:
+            compact_lower = re.sub(r"[^a-z]", "", norm_txt)
+            for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
+                if var_key in compact_lower:
                     mandal = m_canon
                     break
 
-            if not mandal:
-                compact_lower = re.sub(r"[^a-z]", "", norm_txt)
-                for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
-                    if var_key in compact_lower:
-                        mandal = m_canon
-                        break
+        if not mandal:
+            for match in re.finditer(r"\bmandal\s*\(?s?\)?\s*[:\-]?\s*([a-z][a-z\s]{1,35})", combined, re.I):
+                cand = match.group(1).split("\n")[0]
+                cand = re.split(
+                    r"\b(?:revenue|division|district|part|date|page|assembly|polling|zilla|parishad|high|school|room)\b",
+                    cand,
+                    flags=re.I,
+                )[0]
+                cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
+                cand = re.sub(r"\s+", " ", cand).strip().title()
+                if (
+                    len(cand) >= 3
+                    and cand.lower() not in {"s", "of", "the", "khammam"}
+                    and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
+                ):
+                    mandal = cand
+                    break
 
-            if not mandal:
-                for match in re.finditer(r"\bmandal\s*\(?s?\)?\s*[:\-]?\s*([a-z][a-z\s]{1,35})", combined, re.I):
-                    cand = match.group(1).split("\n")[0]
-                    cand = re.split(
-                        r"\b(?:revenue|division|district|part|date|page|assembly|polling|zilla|parishad|high|school|room)\b",
-                        cand,
-                        flags=re.I,
-                    )[0]
-                    cand = re.sub(r"[^A-Za-z\s]", " ", cand)
-                    cand = re.sub(r"\s+", " ", cand).strip().title()
-                    if (
-                        len(cand) >= 3
-                        and cand.lower() not in {"s", "of", "the", "khammam"}
-                        and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
-                    ):
-                        mandal = cand
-                        break
-
-            part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", combined, re.IGNORECASE)
-            if part_line:
-                part = part_line.group(1)
-        doc.close()
+        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", combined, re.IGNORECASE)
+        if part_line:
+            part = part_line.group(1)
     except Exception:
         pass
 
@@ -460,9 +536,7 @@ def read_page(img):
 def process_page(args):
     pdf_path, page_no, dpi = args
     try:
-        doc = fitz.open(pdf_path)
-        img = _render_page_bgr(doc, page_no, dpi)
-        doc.close()
+        img = render_page_bgr_safe(pdf_path, page_no, dpi)
         rows = read_page(img)
         for r in rows:
             r["page"] = page_no
@@ -968,6 +1042,7 @@ def parse_aliases(txt):
 
 def main():
     st.set_page_config(page_title="Voter Roll Purifier", layout="wide")
+    inject_background_style()
     st.title("Voter roll PDFs → purified Excel")
 
     with st.sidebar:
@@ -1007,8 +1082,7 @@ def main():
             f.write(u.getbuffer())
             tpath = f.name
         temp_paths[u.name] = tpath
-        with fitz.open(tpath) as d:
-            page_counts[u.name] = len(d)
+        page_counts[u.name] = get_pdf_page_count(tpath)
         auto_mandal, auto_part = extract_mandal_and_part_from_page1(tpath, u.name)
 
         c1, c2, c3 = st.columns([3, 3, 2])
@@ -1109,6 +1183,11 @@ def main():
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
             )
+
+    st.markdown(
+        '<div class="credit-footer">Designed and Developed by - SUMANTH MUTHAMALA</div>',
+        unsafe_allow_html=True,
+    )
 
 
 if __name__ == "__main__":
