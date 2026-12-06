@@ -1,16 +1,13 @@
 """
 Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
 -----------------------------------------------------------------------
-Pipeline:
-  1. Inspect Page 1 of each PDF to auto-detect Mandal & Part No. (with manual override)
-  2. Render PDF pages at configurable DPI
-  3. Detect table grid lines with OpenCV -> isolate every cell cleanly
-  4. Extract the English block of each cell (separating Telugu script below)
-  5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
+Lightweight, direct extraction & purification pipeline:
+  1. Read Page 1 with PyMuPDF + OCR to auto-detect Mandal & Part No. (editable)
+  2. Render pages directly via PyMuPDF (fitz) — no poppler dependency required
+  3. Detect table grid lines with OpenCV -> OCR each cell's English block cleanly
+  4. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
      Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
-  6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
-  7. Render interactive graphics (Plotly charts + optional 3D PyDeck view) & export
-     styled Excel (.xlsx) / Compressed (.zip)
+  5. Normalize villages & hamlets and export clean Excel (.xlsx) / ZIP (.zip)
 """
 import io
 import os
@@ -20,31 +17,18 @@ import re
 import tempfile
 import difflib
 import zipfile
-import base64 as _b64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import cv2
+import fitz  # PyMuPDF
 import numpy as np
 import pandas as pd
 import pytesseract
 from pytesseract import Output
-from pdf2image import convert_from_path, pdfinfo_from_path
 from PIL import Image
 import streamlit as st
-
-try:
-    import plotly.graph_objects as go
-    HAS_PLOTLY = True
-except Exception:
-    HAS_PLOTLY = False
-
-try:
-    import pydeck as pdk
-    HAS_PYDECK = True
-except Exception:
-    HAS_PYDECK = False
 
 # =====================================================================================
 # 0. CONSTANTS & CANONICAL VOCABULARIES
@@ -62,7 +46,6 @@ OUT_COLS = [
     "EPIC Number of AC (if any)",
 ]
 
-# All 21 official Mandals of Khammam District (multi-word / longer names checked first)
 KHAMMAM_DISTRICT_MANDALS = [
     "Khammam Rural",
     "Khammam Urban",
@@ -111,7 +94,7 @@ NOT_A_VILLAGE = {
     "khammam", "telangana", "india", "village", "mandal", "mandalam", "post", "road",
     "street", "colony", "near", "main", "bazar", "bazaar", "temple", "school",
     "center", "centre", "dist", "district", "gp", "hno", "ward", "blocks",
-    "division", "revenue", "constituency", "graduates", "electoral", "roll"
+    "division", "revenue", "constituency", "graduates", "electoral", "roll",
 }
 
 SEED_OCCUPATIONS = [
@@ -195,94 +178,6 @@ NOT_NAME_START = re.compile(
 
 
 # =====================================================================================
-# PERSISTENT BACKGROUND, BOTTOM-LEFT FLAG & ANIMATED STYLING
-# =====================================================================================
-def get_background_css() -> str:
-    cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
-    if not os.path.exists(cached_jpg):
-        for candidate in [
-            "MLC Graduates console background.png",
-            "MLC Graduates console background.jpg",
-            "brs_banner_bg.png",
-            "1984448.png",
-            "background.png",
-        ]:
-            if os.path.exists(candidate):
-                try:
-                    with Image.open(candidate) as im:
-                        rgb = im.convert("RGB")
-                        rgb.thumbnail((1440, 810), Image.Resampling.LANCZOS)
-                        rgb.save(cached_jpg, format="JPEG", quality=78, optimize=True)
-                except Exception:
-                    pass
-                break
-
-    if os.path.exists(cached_jpg):
-        with open(cached_jpg, "rb") as f:
-            b64_bg = _b64.b64encode(f.read()).decode("utf-8")
-        return (
-            f'background-image: url("data:image/jpeg;base64,{b64_bg}") !important;'
-            "background-size: cover !important;"
-            "background-position: center center !important;"
-            "background-repeat: no-repeat !important;"
-            "background-attachment: fixed !important;"
-        )
-    return "background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;"
-
-
-def inject_theme():
-    bg_css = get_background_css()
-    css_block = (
-        "<style>"
-        ".stApp {" + bg_css + "filter: brightness(1.03) saturate(1.06);}"
-        "[data-testid='stAppViewContainer'], [data-testid='stMain'], section.main {background: transparent !important;}"
-        "[data-testid='stAppViewBlockContainer'], .main, div[data-stale='true'], [data-stale='true'] {opacity: 1 !important; filter: none !important; transition: none !important;}"
-        "header[data-testid='stHeader'] {background: transparent !important;}"
-        ".main .block-container, [data-testid='stMainBlockContainer'] {max-width: 980px !important; padding-top: 2.0rem !important; padding-bottom: 6.5rem !important; position: relative !important; z-index: 10 !important;}"
-        "@keyframes fadeSlideUp {0% {opacity: 0; transform: translateY(14px);} 100% {opacity: 1; transform: translateY(0);}}"
-        "@keyframes goldBorderGlow {0% {box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5);} 50% {box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85);} 100% {box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5);}}"
-        "@keyframes shimmerSweep {0% {background-position: -200% center;} 100% {background-position: 200% center;}}"
-        "@keyframes flagWaveMotion {"
-        "0% {transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px;}"
-        "25% {transform: skewY(3deg) scaleX(1.02); border-radius: 3px 10px 16px 3px;}"
-        "50% {transform: skewY(-2deg) scaleX(0.99); border-radius: 3px 16px 10px 3px;}"
-        "75% {transform: skewY(3deg) scaleX(1.02); border-radius: 3px 11px 15px 3px;}"
-        "100% {transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px;}}"
-        ".bl-flag-wrap {position: fixed; bottom: 58px; left: 16px; z-index: 9998; display: flex; align-items: flex-end; gap: 2px; pointer-events: none; filter: drop-shadow(0 6px 14px rgba(136, 14, 79, 0.35));}"
-        ".flag-pole {width: 5px; height: 82px; background: linear-gradient(180deg, #FDE047 0%, #D97706 100%); border-radius: 3px;}"
-        ".waving-flag-sheet {width: 96px; height: 54px; margin-bottom: 24px; background: linear-gradient(135deg, #FF2A9D 0%, #E61A8D 55%, #AD1457 100%); border: 1.5px solid #FDE047; display: flex; flex-direction: column; justify-content: center; align-items: center; position: relative; animation: flagWaveMotion 2.2s ease-in-out infinite;}"
-        ".flag-top-stripe, .flag-bottom-stripe {width: 100%; height: 5px; background: rgba(253, 224, 71, 0.85); position: absolute;}"
-        ".flag-top-stripe {top: 4px;}"
-        ".flag-bottom-stripe {bottom: 4px;}"
-        ".flag-car-emblem {font-size: 22px;}"
-        ".header-banner {background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important; backdrop-filter: blur(12px) !important; border: 2.5px solid #F59E0B !important; border-left: 9px solid #E61A8D !important; border-radius: 18px; padding: 18px 24px; margin-bottom: 16px; animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;}"
-        ".header-badge {display: inline-block; background: linear-gradient(90deg, #E61A8D, #AD1457, #E61A8D); background-size: 200% auto; color: #FFFFFF; font-size: 11.5px; font-weight: 800; letter-spacing: 0.9px; padding: 4px 14px; border-radius: 20px; border: 1.5px solid #FDE047; margin-bottom: 8px; text-transform: uppercase; animation: shimmerSweep 2.8s linear infinite;}"
-        ".header-banner h2 {margin: 0; color: #880E4F !important; font-weight: 900; font-size: 22px;}"
-        ".header-banner p {margin: 6px 0 0 0; color: #1E293B !important; font-size: 13.5px; font-weight: 600;}"
-        ".gfx-card {background: rgba(255, 255, 255, 0.90) !important; backdrop-filter: blur(10px) !important; border: 1.5px solid #F59E0B !important; border-radius: 16px; padding: 14px 18px; margin-bottom: 14px; box-shadow: 0 6px 20px rgba(230, 26, 141, 0.14);}"
-        ".gfx-title {color: #880E4F; font-weight: 800; font-size: 15px; margin-bottom: 6px;}"
-        "[data-testid='stFileUploader'], [data-testid='stExpander'] {background: rgba(255, 255, 255, 0.92) !important; backdrop-filter: blur(10px) !important; border: 2px dashed #E61A8D !important; border-radius: 16px !important; padding: 12px 16px !important; box-shadow: 0 6px 22px rgba(230, 26, 141, 0.16) !important; margin-bottom: 14px !important;}"
-        "div[data-testid='stMetric'] {background: rgba(255, 255, 255, 0.92) !important; border: 1.5px solid #F59E0B !important; border-left: 5px solid #E61A8D !important; border-radius: 14px; padding: 14px 16px; box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);}"
-        "div[data-testid='stMetricLabel'] p {color: #475569 !important; font-weight: 800 !important;}"
-        "div[data-testid='stMetricValue'] {color: #C2185B !important; font-weight: 900 !important;}"
-        "[data-testid='stDataFrame'], [data-testid='stDataEditor'] {background: rgba(255, 255, 255, 0.95) !important; border-radius: 14px !important; border: 2px solid #F48FB1 !important; padding: 6px !important; box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;}"
-        "div.stButton > button, div.stDownloadButton > button {background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important; background-size: 200% auto !important; color: #FFFFFF !important; font-weight: 800 !important; font-size: 14.5px !important; border-radius: 12px !important; border: 2px solid #FDE047 !important; padding: 12px 22px !important; box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;}"
-        ".persistent-credit-bar {position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 9999; background: linear-gradient(90deg, #880E4F 0%, #C2185B 50%, #880E4F 100%); background-size: 200% auto; color: #FFFFFF !important; padding: 9px 26px; border-radius: 30px; border: 2px solid #FDE047; font-size: 14px; font-weight: 800; letter-spacing: 0.6px; box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6); animation: shimmerSweep 4s linear infinite; white-space: nowrap;}"
-        ".persistent-credit-bar span {color: #FDE047 !important; font-weight: 900; text-transform: uppercase; letter-spacing: 1px;}"
-        "</style>"
-        "<div class='bl-flag-wrap' title='BRS Flag'>"
-        "<div class='flag-pole'></div>"
-        "<div class='waving-flag-sheet'>"
-        "<div class='flag-top-stripe'></div>"
-        "<div class='flag-car-emblem'>&#128663;</div>"
-        "<div class='flag-bottom-stripe'></div>"
-        "</div></div>"
-        "<div class='persistent-credit-bar'>Designed and Developed by - <span>SUMANTH MUTHAMALA</span></div>"
-    )
-    st.markdown(css_block, unsafe_allow_html=True)
-
-
-# =====================================================================================
 # 1. TEXT NORMALISATION & PAGE-1 MANDAL / PART EXTRACTION
 # =====================================================================================
 def norm_key(s: str) -> str:
@@ -356,11 +251,15 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
     return out
 
 
+def _render_page_bgr(doc: fitz.Document, page_no_1indexed: int, dpi: int) -> np.ndarray:
+    page = doc[page_no_1indexed - 1]
+    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+
+
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
-    """
-    Extracts Mandal name and Part No. from Page 1 of the PDF without mistaking a
-    school or polling center name (e.g. 'Zilla Parishad High School') for the Mandal.
-    """
+    """Extracts Mandal name and Part No. from Page 1 of the PDF without using school/center names."""
     mandal, part = "", ""
     base = os.path.splitext(filename)[0]
     p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})(?:_\d+)?$", base, re.IGNORECASE)
@@ -368,48 +267,50 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1)[0]
-        txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
-        norm_txt = re.sub(r"[^a-z0-9]+", " ", (txt_p1 or "").lower())
-        norm_txt = re.sub(r"\s+", " ", norm_txt).strip()
+        doc = fitz.open(pdf_path)
+        if len(doc) > 0:
+            native_txt = doc[0].get_text() or ""
+            img_p1 = _render_page_bgr(doc, 1, 180)
+            ocr_txt = pytesseract.image_to_string(img_p1, lang="eng", config="--psm 6")
+            combined = f"{native_txt}\n{ocr_txt}"
+            norm_txt = re.sub(r"[^a-z0-9]+", " ", combined.lower())
+            norm_txt = re.sub(r"\s+", " ", norm_txt).strip()
 
-        # 1. Check multi-word and single-word Khammam District Mandals first
-        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=lambda x: (-len(x.split()), -len(x))):
-            m_norm = re.sub(r"[^a-z0-9]+", " ", m_canon.lower()).strip()
-            if re.search(r"\b" + re.escape(m_norm) + r"\b", norm_txt):
-                mandal = m_canon
-                break
-
-        # 2. Check spelling variants
-        if not mandal:
-            compact_lower = re.sub(r"[^a-z]", "", norm_txt)
-            for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
-                if var_key in compact_lower:
+            for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=lambda x: (-len(x.split()), -len(x))):
+                m_norm = re.sub(r"[^a-z0-9]+", " ", m_canon.lower()).strip()
+                if re.search(r"\b" + re.escape(m_norm) + r"\b", norm_txt):
                     mandal = m_canon
                     break
 
-        # 3. Fallback to 'Mandal(s) :' label while excluding school / polling center names
-        if not mandal:
-            for match in re.finditer(r"\bmandal\s*\(?s?\)?\s*[:\-]?\s*([a-z][a-z\s]{1,35})", txt_p1 or "", re.I):
-                cand = match.group(1).split("\n")[0]
-                cand = re.split(
-                    r"\b(?:revenue|division|district|part|date|page|assembly|polling|zilla|parishad|high|school|room)\b",
-                    cand,
-                    flags=re.I,
-                )[0]
-                cand = re.sub(r"[^A-Za-z\s]", " ", cand)
-                cand = re.sub(r"\s+", " ", cand).strip().title()
-                if (
-                    len(cand) >= 3
-                    and cand.lower() not in {"s", "of", "the", "khammam"}
-                    and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
-                ):
-                    mandal = cand
-                    break
+            if not mandal:
+                compact_lower = re.sub(r"[^a-z]", "", norm_txt)
+                for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
+                    if var_key in compact_lower:
+                        mandal = m_canon
+                        break
 
-        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", txt_p1 or "", re.IGNORECASE)
-        if part_line:
-            part = part_line.group(1)
+            if not mandal:
+                for match in re.finditer(r"\bmandal\s*\(?s?\)?\s*[:\-]?\s*([a-z][a-z\s]{1,35})", combined, re.I):
+                    cand = match.group(1).split("\n")[0]
+                    cand = re.split(
+                        r"\b(?:revenue|division|district|part|date|page|assembly|polling|zilla|parishad|high|school|room)\b",
+                        cand,
+                        flags=re.I,
+                    )[0]
+                    cand = re.sub(r"[^A-Za-z\s]", " ", cand)
+                    cand = re.sub(r"\s+", " ", cand).strip().title()
+                    if (
+                        len(cand) >= 3
+                        and cand.lower() not in {"s", "of", "the", "khammam"}
+                        and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
+                    ):
+                        mandal = cand
+                        break
+
+            part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", combined, re.IGNORECASE)
+            if part_line:
+                part = part_line.group(1)
+        doc.close()
     except Exception:
         pass
 
@@ -559,8 +460,9 @@ def read_page(img):
 def process_page(args):
     pdf_path, page_no, dpi = args
     try:
-        pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no, last_page=page_no)[0]
-        img = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+        doc = fitz.open(pdf_path)
+        img = _render_page_bgr(doc, page_no, dpi)
+        doc.close()
         rows = read_page(img)
         for r in rows:
             r["page"] = page_no
@@ -934,7 +836,7 @@ def build_dataframe(
 
 
 # =====================================================================================
-# 6. GRAPHICS & EXCEL WRITER
+# 6. EXCEL WRITER
 # =====================================================================================
 def village_summary(master):
     if master is None or master.empty:
@@ -962,108 +864,6 @@ def village_summary(master):
     s = pd.DataFrame(rows).sort_values("Total Voters", ascending=False).reset_index(drop=True)
     s.insert(0, "S.No.", range(1, len(s) + 1))
     return s
-
-
-def render_voter_graphics(master: pd.DataFrame, summ: pd.DataFrame):
-    if master.empty:
-        return
-
-    st.markdown('<div class="gfx-card"><div class="gfx-title">📈 Constituency &amp; Village Voter Analytics</div>', unsafe_allow_html=True)
-    col_l, col_r = st.columns([1.4, 1.0])
-
-    with col_l:
-        top_v = summ.head(12).iloc[::-1]
-        if HAS_PLOTLY and not top_v.empty:
-            fig_bar = go.Figure(
-                go.Bar(
-                    x=top_v["Total Voters"],
-                    y=top_v["Village / Hamlet"],
-                    orientation="h",
-                    marker=dict(
-                        color=top_v["Total Voters"],
-                        colorscale=[[0, "#F48FB1"], [0.5, "#E61A8D"], [1, "#880E4F"]],
-                        line=dict(color="#FDE047", width=1),
-                    ),
-                    hovertemplate="<b>%{y}</b><br>Total Voters: %{x}<extra></extra>",
-                )
-            )
-            fig_bar.update_layout(
-                title=dict(text="Top Villages / Hamlets by Voter Count", font=dict(size=14, color="#880E4F")),
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(255,255,255,0.45)",
-                margin=dict(l=10, r=16, t=38, b=16),
-                height=320,
-                xaxis=dict(showgrid=True, gridcolor="rgba(136,14,79,0.12)", tickfont=dict(color="#1E293B")),
-                yaxis=dict(tickfont=dict(color="#1E293B", size=11)),
-            )
-            st.plotly_chart(fig_bar, use_container_width=True, theme=None)
-        else:
-            st.bar_chart(summ.set_index("Village / Hamlet")["Total Voters"].head(12))
-
-    with col_r:
-        g_counts = master[OUT_COLS[8]].fillna("Female").value_counts()
-        if HAS_PLOTLY and not g_counts.empty:
-            palette = {"Male": "#E61A8D", "Female": "#F59E0B", "Third Gender": "#880E4F"}
-            colors = [palette.get(lbl, "#AD1457") for lbl in g_counts.index]
-            fig_donut = go.Figure(
-                go.Pie(
-                    labels=g_counts.index,
-                    values=g_counts.values,
-                    hole=0.56,
-                    marker=dict(colors=colors, line=dict(color="#FFFFFF", width=2)),
-                    textinfo="label+value+percent",
-                    hovertemplate="<b>%{label}</b>: %{value} (%{percent})<extra></extra>",
-                )
-            )
-            fig_donut.update_layout(
-                title=dict(text="Gender Distribution", font=dict(size=14, color="#880E4F")),
-                paper_bgcolor="rgba(0,0,0,0)",
-                plot_bgcolor="rgba(0,0,0,0)",
-                margin=dict(l=8, r=8, t=38, b=8),
-                height=320,
-                showlegend=False,
-            )
-            st.plotly_chart(fig_donut, use_container_width=True, theme=None)
-        else:
-            st.bar_chart(g_counts)
-
-    if HAS_PYDECK and not summ.empty:
-        with st.expander("🧊 3D Village Voter Density View (PyDeck)", expanded=False):
-            top_3d = summ.head(25).copy()
-            coords = []
-            for idx in range(len(top_3d)):
-                row_i, col_i = divmod(idx, 5)
-                coords.append({
-                    "village": top_3d.iloc[idx]["Village / Hamlet"],
-                    "voters": int(top_3d.iloc[idx]["Total Voters"]),
-                    "male": int(top_3d.iloc[idx]["Male Voters"]),
-                    "female": int(top_3d.iloc[idx]["Female Voters"]),
-                    "lon": 80.15 + (col_i - 2) * 0.035,
-                    "lat": 17.24 + (row_i - 2) * 0.030,
-                })
-            df_3d = pd.DataFrame(coords)
-            layer = pdk.Layer(
-                "ColumnLayer",
-                data=df_3d,
-                get_position=["lon", "lat"],
-                get_elevation="voters",
-                elevation_scale=25,
-                radius=900,
-                get_fill_color="[230, 26, 141, 220]",
-                pickable=True,
-                auto_highlight=True,
-            )
-            view_state = pdk.ViewState(latitude=17.24, longitude=80.15, zoom=10.2, pitch=48, bearing=15)
-            st.pydeck_chart(
-                pdk.Deck(
-                    layers=[layer],
-                    initial_view_state=view_state,
-                    tooltip={"text": "{village}\nTotal: {voters} (M: {male} | F: {female})"},
-                ),
-                use_container_width=True,
-            )
-
-    st.markdown("</div>", unsafe_allow_html=True)
 
 
 def to_excel(master, review, village_sheets=True):
@@ -1167,33 +967,19 @@ def parse_aliases(txt):
 
 
 def main():
-    st.set_page_config(
-        page_title="Graduate MLC Electoral Roll Console | District Level",
-        page_icon="🚗",
-        layout="wide",
-        initial_sidebar_state="collapsed",
-    )
-    inject_theme()
-
-    st.markdown(
-        '<div class="header-banner">'
-        '<div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>'
-        "<h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>"
-        "<p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), displays interactive graphics, and exports clean multi-sheet Excel / ZIP.</p>"
-        "</div>",
-        unsafe_allow_html=True,
-    )
+    st.set_page_config(page_title="Voter Roll Purifier", layout="wide")
+    st.title("Voter roll PDFs → purified Excel")
 
     with st.sidebar:
-        st.header("Extraction & Purification Settings")
-        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300)
+        st.header("Settings")
+        dpi = st.select_slider("OCR resolution (dpi)", [200, 250, 300], 250)
         workers = st.slider("Parallel workers", 1, max(1, os.cpu_count() or 1), max(1, (os.cpu_count() or 2) - 1))
         cutoff = st.slider(
             "Village match strictness", 0.70, 0.95, 0.82, 0.01,
-            help="Lower = more aggressive spelling correction"
+            help="Lower = more aggressive spelling correction",
         )
         auto = st.checkbox("Auto-discover villages from the PDF itself", True)
-        clean_text = st.checkbox("Standardize Qualification & Occupation spellings", True)
+        clean_text = st.checkbox("Also fix typos in Occupation / Qualification", True)
         st.caption("Optional master village list (CSV / XLSX / TXT). Columns: Village, and optionally Mandal.")
         mlist = st.file_uploader("Master village list", type=["csv", "xlsx", "xls", "txt"], label_visibility="collapsed")
         st.caption("Optional spelling shortcuts, one per line: wrong spelling = Right Village")
@@ -1205,38 +991,41 @@ def main():
     aliases = parse_aliases(alias_txt)
 
     ups = st.file_uploader(
-        "📁 Upload one or more scanned voter-list PDFs (Mandal & Part No. auto-read from Page 1)",
+        "Upload one or more scanned voter-list PDFs (Mandal & Part No. auto-read from Page 1)",
         type="pdf",
         accept_multiple_files=True,
     )
     if not ups:
-        st.info("Upload one or more PDFs above. Mandal name and Part No. are automatically read from Page 1 of each PDF and can be adjusted below.")
+        st.info("Upload one or more PDFs above. Mandal name and Part No. are read from Page 1 and can be edited below.")
         return
 
     cfg = {}
     temp_paths = {}
+    page_counts = {}
     for u in ups:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
             f.write(u.getbuffer())
             tpath = f.name
         temp_paths[u.name] = tpath
+        with fitz.open(tpath) as d:
+            page_counts[u.name] = len(d)
         auto_mandal, auto_part = extract_mandal_and_part_from_page1(tpath, u.name)
 
         c1, c2, c3 = st.columns([3, 3, 2])
-        mandal = c1.text_input(f"Mandal (from Page 1) - {u.name}", auto_mandal, key=f"m_{u.name}")
+        mandal = c1.text_input(f"Mandal - {u.name}", auto_mandal, key=f"m_{u.name}")
         part = c2.text_input(f"Part No. - {u.name}", auto_part, key=f"p_{u.name}")
-        c3.caption(f"{u.size / 1e6:.1f} MB")
+        c3.caption(f"{page_counts[u.name]} pages • {u.size / 1e6:.1f} MB")
         cfg[u.name] = (mandal.strip(), part.strip())
 
-    start_page_default = st.number_input("Start page (Page 2 skips cover page)", min_value=1, value=2)
+    start_page_default = st.number_input("First page (Page 2 skips cover sheet)", min_value=1, value=2)
     test_mode = st.checkbox("Test run: only 5 pages per PDF", False)
 
-    if st.button("⚡ Process all", type="primary"):
+    if st.button("Process all", type="primary"):
         st.session_state["raw"] = {}
         st.session_state["errors"] = []
         for u in ups:
             path = temp_paths[u.name]
-            n = pdfinfo_from_path(path)["Pages"]
+            n = page_counts[u.name]
             s_p = max(1, min(int(start_page_default), n))
             e_p = min(n, s_p + 4) if test_mode else n
             pages = list(range(s_p, e_p + 1))
@@ -1295,8 +1084,6 @@ def main():
         m4.metric("Villages", master.groupby(["Mandal", "Village / Hamlet"], dropna=False).ngroups if not master.empty else 0)
         m5.metric("Rows to review", len(review))
 
-        render_voter_graphics(master, summ)
-
         t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
         t1.dataframe(master, use_container_width=True)
         t2.dataframe(summ, use_container_width=True)
@@ -1308,7 +1095,7 @@ def main():
             fname, (m, r) = next(iter(per_file.items()))
             mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
             out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
-            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, use_container_width=True)
+            st.download_button("Download Excel", to_excel(m, r), out_name, mime=mime)
         else:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1317,11 +1104,10 @@ def main():
                     mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
                     z.writestr(f"{mand_tag or os.path.splitext(fname)[0]}_Purified.xlsx", to_excel(m, r))
             st.download_button(
-                "🗜️ Download ZIP (district workbook + one Excel per PDF)",
+                "Download ZIP (district workbook + one Excel per PDF)",
                 buf.getvalue(),
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
-                use_container_width=True,
             )
 
 
