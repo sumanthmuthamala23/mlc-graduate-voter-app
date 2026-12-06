@@ -9,8 +9,8 @@ Pipeline:
   5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
      Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
   6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
-  7. Render interactive graphics (Plotly charts + optional 3D PyDeck view), bottom-left
-     BRS Flag.mp4 player, and export styled Excel (.xlsx) / Compressed (.zip)
+  7. Render interactive graphics (Plotly charts + optional 3D PyDeck view) & export
+     styled Excel (.xlsx) / Compressed (.zip)
 """
 import io
 import os
@@ -62,6 +62,7 @@ OUT_COLS = [
     "EPIC Number of AC (if any)",
 ]
 
+# All 21 official Mandals of Khammam District (multi-word / longer names checked first)
 KHAMMAM_DISTRICT_MANDALS = [
     "Khammam Rural",
     "Khammam Urban",
@@ -194,7 +195,7 @@ NOT_NAME_START = re.compile(
 
 
 # =====================================================================================
-# PERSISTENT BACKGROUND, BOTTOM-LEFT BRS FLAG & ANIMATED STYLING
+# PERSISTENT BACKGROUND, BOTTOM-LEFT FLAG & ANIMATED STYLING
 # =====================================================================================
 def get_background_css() -> str:
     cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
@@ -219,282 +220,66 @@ def get_background_css() -> str:
     if os.path.exists(cached_jpg):
         with open(cached_jpg, "rb") as f:
             b64_bg = _b64.b64encode(f.read()).decode("utf-8")
-        return f"""
-            background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
-            background-size: cover !important;
-            background-position: center center !important;
-            background-repeat: no-repeat !important;
-            background-attachment: fixed !important;
-        """
-    return """
-        background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
-    """
-
-
-def get_bottom_left_flag_html() -> str:
-    """Renders BRS Flag.mp4 (if present in repo) at bottom-left, or a waving flag fallback."""
-    for vid_candidate in ["BRS Flag.mp4", "BRS Flag.webm", "custom_flag.webm", "custom_flag.mp4", "flag_wave.webm"]:
-        if os.path.exists(vid_candidate):
-            mime = "video/webm" if vid_candidate.lower().endswith(".webm") else "video/mp4"
-            with open(vid_candidate, "rb") as vf:
-                b64_vid = _b64.b64encode(vf.read()).decode("utf-8")
-            return f"""
-            <div class="bl-flag-wrap" title="BRS Flag">
-                <video autoplay loop muted playsinline src="data:{mime};base64,{b64_vid}"></video>
-            </div>
-            """
-
-    return """
-    <div class="bl-flag-wrap" title="BRS Flag">
-        <div class="flag-pole"></div>
-        <div class="waving-flag-sheet">
-            <div class="flag-top-stripe"></div>
-            <div class="flag-car-emblem">🚗</div>
-            <div class="flag-bottom-stripe"></div>
-        </div>
-    </div>
-    """
+        return (
+            f'background-image: url("data:image/jpeg;base64,{b64_bg}") !important;'
+            "background-size: cover !important;"
+            "background-position: center center !important;"
+            "background-repeat: no-repeat !important;"
+            "background-attachment: fixed !important;"
+        )
+    return "background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;"
 
 
 def inject_theme():
     bg_css = get_background_css()
-    flag_html = get_bottom_left_flag_html()
-    st.markdown(f"""
-    <style>
-        .stApp {{
-            {bg_css}
-            filter: brightness(1.03) saturate(1.06);
-        }}
-        [data-testid="stAppViewContainer"],
-        [data-testid="stMain"],
-        section.main {{
-            background: transparent !important;
-        }}
-        [data-testid="stAppViewBlockContainer"],
-        .main,
-        div[data-stale="true"],
-        [data-stale="true"] {{
-            opacity: 1 !important;
-            filter: none !important;
-            transition: none !important;
-        }}
-        header[data-testid="stHeader"] {{
-            background: transparent !important;
-        }}
-        .main .block-container,
-        [data-testid="stMainBlockContainer"] {{
-            max-width: 980px !important;
-            padding-top: 2.0rem !important;
-            padding-bottom: 6.5rem !important;
-            position: relative !important;
-            z-index: 10 !important;
-        }}
-        @keyframes fadeSlideUp {{
-            0% {{ opacity: 0; transform: translateY(14px); }}
-            100% {{ opacity: 1; transform: translateY(0); }}
-        }}
-        @keyframes goldBorderGlow {{
-            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
-            50% {{ box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85); }}
-            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
-        }}
-        @keyframes shimmerSweep {{
-            0% {{ background-position: -200% center; }}
-            100% {{ background-position: 200% center; }}
-        }}
-        @keyframes flagWaveMotion {{
-            0% {{ transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px; }}
-            25% {{ transform: skewY(3deg) scaleX(1.02); border-radius: 3px 10px 16px 3px; }}
-            50% {{ transform: skewY(-2deg) scaleX(0.99); border-radius: 3px 16px 10px 3px; }}
-            75% {{ transform: skewY(3deg) scaleX(1.02); border-radius: 3px 11px 15px 3px; }}
-            100% {{ transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px; }}
-        }}
-
-        /* Bottom-Left Flag Player (Above Credit Bar, Clear of Portraits) */
-        .bl-flag-wrap {{
-            position: fixed;
-            bottom: 58px;
-            left: 16px;
-            z-index: 9998;
-            display: flex;
-            align-items: flex-end;
-            gap: 2px;
-            pointer-events: none;
-            filter: drop-shadow(0 6px 14px rgba(136, 14, 79, 0.35));
-        }}
-        .bl-flag-wrap video {{
-            width: 164px;
-            height: 96px;
-            object-fit: cover;
-            border-radius: 12px;
-            border: 2px solid #FDE047;
-            background: rgba(255, 255, 255, 0.85);
-        }}
-        .flag-pole {{
-            width: 5px;
-            height: 82px;
-            background: linear-gradient(180deg, #FDE047 0%, #D97706 100%);
-            border-radius: 3px;
-            box-shadow: 0 2px 6px rgba(0,0,0,0.25);
-        }}
-        .waving-flag-sheet {{
-            width: 96px;
-            height: 54px;
-            margin-bottom: 24px;
-            background: linear-gradient(135deg, #FF2A9D 0%, #E61A8D 55%, #AD1457 100%);
-            border: 1.5px solid #FDE047;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            position: relative;
-            animation: flagWaveMotion 2.2s ease-in-out infinite;
-        }}
-        .flag-top-stripe, .flag-bottom-stripe {{
-            width: 100%;
-            height: 5px;
-            background: rgba(253, 224, 71, 0.85);
-            position: absolute;
-        }}
-        .flag-top-stripe {{ top: 4px; }}
-        .flag-bottom-stripe {{ bottom: 4px; }}
-        .flag-car-emblem {{
-            font-size: 22px;
-            filter: drop-shadow(0 1px 2px rgba(0,0,0,0.4));
-        }}
-
-        .header-banner {{
-            background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
-            backdrop-filter: blur(12px) !important;
-            -webkit-backdrop-filter: blur(12px) !important;
-            border: 2.5px solid #F59E0B !important;
-            border-left: 9px solid #E61A8D !important;
-            border-radius: 18px;
-            padding: 18px 24px;
-            margin-bottom: 16px;
-            animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;
-        }}
-        .header-badge {{
-            display: inline-block;
-            background: linear-gradient(90deg, #E61A8D, #AD1457, #E61A8D);
-            background-size: 200% auto;
-            color: #FFFFFF;
-            font-size: 11.5px;
-            font-weight: 800;
-            letter-spacing: 0.9px;
-            padding: 4px 14px;
-            border-radius: 20px;
-            border: 1.5px solid #FDE047;
-            margin-bottom: 8px;
-            text-transform: uppercase;
-            animation: shimmerSweep 2.8s linear infinite;
-        }}
-        .header-banner h2 {{
-            margin: 0;
-            color: #880E4F !important;
-            font-weight: 900;
-            font-size: 22px;
-        }}
-        .header-banner p {{
-            margin: 6px 0 0 0;
-            color: #1E293B !important;
-            font-size: 13.5px;
-            font-weight: 600;
-        }}
-        .gfx-card {{
-            background: rgba(255, 255, 255, 0.90) !important;
-            backdrop-filter: blur(10px) !important;
-            border: 1.5px solid #F59E0B !important;
-            border-radius: 16px;
-            padding: 14px 18px;
-            margin-bottom: 14px;
-            box-shadow: 0 6px 20px rgba(230, 26, 141, 0.14);
-            animation: fadeSlideUp 0.5s ease-out;
-        }}
-        .gfx-title {{
-            color: #880E4F;
-            font-weight: 800;
-            font-size: 15px;
-            margin-bottom: 6px;
-        }}
-        [data-testid="stFileUploader"], [data-testid="stExpander"] {{
-            background: rgba(255, 255, 255, 0.92) !important;
-            backdrop-filter: blur(10px) !important;
-            border: 2px dashed #E61A8D !important;
-            border-radius: 16px !important;
-            padding: 12px 16px !important;
-            box-shadow: 0 6px 22px rgba(230, 26, 141, 0.16) !important;
-            margin-bottom: 14px !important;
-        }}
-        div[data-testid="stMetric"] {{
-            background: rgba(255, 255, 255, 0.92) !important;
-            border: 1.5px solid #F59E0B !important;
-            border-left: 5px solid #E61A8D !important;
-            border-radius: 14px;
-            padding: 14px 16px;
-            box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);
-            transition: transform 0.2s ease;
-        }}
-        div[data-testid="stMetric"]:hover {{
-            transform: translateY(-2px);
-        }}
-        div[data-testid="stMetricLabel"] p {{
-            color: #475569 !important;
-            font-weight: 800 !important;
-        }}
-        div[data-testid="stMetricValue"] {{
-            color: #C2185B !important;
-            font-weight: 900 !important;
-        }}
-        [data-testid="stDataFrame"], [data-testid="stDataEditor"] {{
-            background: rgba(255, 255, 255, 0.95) !important;
-            border-radius: 14px !important;
-            border: 2px solid #F48FB1 !important;
-            padding: 6px !important;
-            box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;
-        }}
-        div.stButton > button, div.stDownloadButton > button {{
-            background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important;
-            background-size: 200% auto !important;
-            color: #FFFFFF !important;
-            font-weight: 800 !important;
-            font-size: 14.5px !important;
-            border-radius: 12px !important;
-            border: 2px solid #FDE047 !important;
-            padding: 12px 22px !important;
-            box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;
-        }}
-        .persistent-credit-bar {{
-            position: fixed;
-            bottom: 12px;
-            left: 50%;
-            transform: translateX(-50%);
-            z-index: 9999;
-            background: linear-gradient(90deg, #880E4F 0%, #C2185B 50%, #880E4F 100%);
-            background-size: 200% auto;
-            color: #FFFFFF !important;
-            padding: 9px 26px;
-            border-radius: 30px;
-            border: 2px solid #FDE047;
-            font-size: 14px;
-            font-weight: 800;
-            letter-spacing: 0.6px;
-            box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6);
-            animation: shimmerSweep 4s linear infinite;
-            white-space: nowrap;
-        }}
-        .persistent-credit-bar span {{
-            color: #FDE047 !important;
-            font-weight: 900;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-        }}
-    </style>
-    {flag_html}
-    <div class="persistent-credit-bar">
-        Designed and Developed by - <span>SUMANTH MUTHAMALA</span>
-    </div>
-    """, unsafe_allow_html=True)
+    css_block = (
+        "<style>"
+        ".stApp {" + bg_css + "filter: brightness(1.03) saturate(1.06);}"
+        "[data-testid='stAppViewContainer'], [data-testid='stMain'], section.main {background: transparent !important;}"
+        "[data-testid='stAppViewBlockContainer'], .main, div[data-stale='true'], [data-stale='true'] {opacity: 1 !important; filter: none !important; transition: none !important;}"
+        "header[data-testid='stHeader'] {background: transparent !important;}"
+        ".main .block-container, [data-testid='stMainBlockContainer'] {max-width: 980px !important; padding-top: 2.0rem !important; padding-bottom: 6.5rem !important; position: relative !important; z-index: 10 !important;}"
+        "@keyframes fadeSlideUp {0% {opacity: 0; transform: translateY(14px);} 100% {opacity: 1; transform: translateY(0);}}"
+        "@keyframes goldBorderGlow {0% {box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5);} 50% {box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85);} 100% {box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5);}}"
+        "@keyframes shimmerSweep {0% {background-position: -200% center;} 100% {background-position: 200% center;}}"
+        "@keyframes flagWaveMotion {"
+        "0% {transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px;}"
+        "25% {transform: skewY(3deg) scaleX(1.02); border-radius: 3px 10px 16px 3px;}"
+        "50% {transform: skewY(-2deg) scaleX(0.99); border-radius: 3px 16px 10px 3px;}"
+        "75% {transform: skewY(3deg) scaleX(1.02); border-radius: 3px 11px 15px 3px;}"
+        "100% {transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px;}}"
+        ".bl-flag-wrap {position: fixed; bottom: 58px; left: 16px; z-index: 9998; display: flex; align-items: flex-end; gap: 2px; pointer-events: none; filter: drop-shadow(0 6px 14px rgba(136, 14, 79, 0.35));}"
+        ".flag-pole {width: 5px; height: 82px; background: linear-gradient(180deg, #FDE047 0%, #D97706 100%); border-radius: 3px;}"
+        ".waving-flag-sheet {width: 96px; height: 54px; margin-bottom: 24px; background: linear-gradient(135deg, #FF2A9D 0%, #E61A8D 55%, #AD1457 100%); border: 1.5px solid #FDE047; display: flex; flex-direction: column; justify-content: center; align-items: center; position: relative; animation: flagWaveMotion 2.2s ease-in-out infinite;}"
+        ".flag-top-stripe, .flag-bottom-stripe {width: 100%; height: 5px; background: rgba(253, 224, 71, 0.85); position: absolute;}"
+        ".flag-top-stripe {top: 4px;}"
+        ".flag-bottom-stripe {bottom: 4px;}"
+        ".flag-car-emblem {font-size: 22px;}"
+        ".header-banner {background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important; backdrop-filter: blur(12px) !important; border: 2.5px solid #F59E0B !important; border-left: 9px solid #E61A8D !important; border-radius: 18px; padding: 18px 24px; margin-bottom: 16px; animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;}"
+        ".header-badge {display: inline-block; background: linear-gradient(90deg, #E61A8D, #AD1457, #E61A8D); background-size: 200% auto; color: #FFFFFF; font-size: 11.5px; font-weight: 800; letter-spacing: 0.9px; padding: 4px 14px; border-radius: 20px; border: 1.5px solid #FDE047; margin-bottom: 8px; text-transform: uppercase; animation: shimmerSweep 2.8s linear infinite;}"
+        ".header-banner h2 {margin: 0; color: #880E4F !important; font-weight: 900; font-size: 22px;}"
+        ".header-banner p {margin: 6px 0 0 0; color: #1E293B !important; font-size: 13.5px; font-weight: 600;}"
+        ".gfx-card {background: rgba(255, 255, 255, 0.90) !important; backdrop-filter: blur(10px) !important; border: 1.5px solid #F59E0B !important; border-radius: 16px; padding: 14px 18px; margin-bottom: 14px; box-shadow: 0 6px 20px rgba(230, 26, 141, 0.14);}"
+        ".gfx-title {color: #880E4F; font-weight: 800; font-size: 15px; margin-bottom: 6px;}"
+        "[data-testid='stFileUploader'], [data-testid='stExpander'] {background: rgba(255, 255, 255, 0.92) !important; backdrop-filter: blur(10px) !important; border: 2px dashed #E61A8D !important; border-radius: 16px !important; padding: 12px 16px !important; box-shadow: 0 6px 22px rgba(230, 26, 141, 0.16) !important; margin-bottom: 14px !important;}"
+        "div[data-testid='stMetric'] {background: rgba(255, 255, 255, 0.92) !important; border: 1.5px solid #F59E0B !important; border-left: 5px solid #E61A8D !important; border-radius: 14px; padding: 14px 16px; box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);}"
+        "div[data-testid='stMetricLabel'] p {color: #475569 !important; font-weight: 800 !important;}"
+        "div[data-testid='stMetricValue'] {color: #C2185B !important; font-weight: 900 !important;}"
+        "[data-testid='stDataFrame'], [data-testid='stDataEditor'] {background: rgba(255, 255, 255, 0.95) !important; border-radius: 14px !important; border: 2px solid #F48FB1 !important; padding: 6px !important; box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;}"
+        "div.stButton > button, div.stDownloadButton > button {background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important; background-size: 200% auto !important; color: #FFFFFF !important; font-weight: 800 !important; font-size: 14.5px !important; border-radius: 12px !important; border: 2px solid #FDE047 !important; padding: 12px 22px !important; box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;}"
+        ".persistent-credit-bar {position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 9999; background: linear-gradient(90deg, #880E4F 0%, #C2185B 50%, #880E4F 100%); background-size: 200% auto; color: #FFFFFF !important; padding: 9px 26px; border-radius: 30px; border: 2px solid #FDE047; font-size: 14px; font-weight: 800; letter-spacing: 0.6px; box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6); animation: shimmerSweep 4s linear infinite; white-space: nowrap;}"
+        ".persistent-credit-bar span {color: #FDE047 !important; font-weight: 900; text-transform: uppercase; letter-spacing: 1px;}"
+        "</style>"
+        "<div class='bl-flag-wrap' title='BRS Flag'>"
+        "<div class='flag-pole'></div>"
+        "<div class='waving-flag-sheet'>"
+        "<div class='flag-top-stripe'></div>"
+        "<div class='flag-car-emblem'>&#128663;</div>"
+        "<div class='flag-bottom-stripe'></div>"
+        "</div></div>"
+        "<div class='persistent-credit-bar'>Designed and Developed by - <span>SUMANTH MUTHAMALA</span></div>"
+    )
+    st.markdown(css_block, unsafe_allow_html=True)
 
 
 # =====================================================================================
@@ -585,34 +370,34 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
     try:
         pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1)[0]
         txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
-        flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
+        norm_txt = re.sub(r"[^a-z0-9]+", " ", (txt_p1 or "").lower())
+        norm_txt = re.sub(r"\s+", " ", norm_txt).strip()
 
-        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
-            if re.search(r"\b" + re.escape(m_canon.lower()) + r"\b", flat_lower):
+        # 1. Check multi-word and single-word Khammam District Mandals first
+        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=lambda x: (-len(x.split()), -len(x))):
+            m_norm = re.sub(r"[^a-z0-9]+", " ", m_canon.lower()).strip()
+            if re.search(r"\b" + re.escape(m_norm) + r"\b", norm_txt):
                 mandal = m_canon
                 break
 
+        # 2. Check spelling variants
         if not mandal:
-            compact_lower = re.sub(r"[^a-z]", "", flat_lower)
+            compact_lower = re.sub(r"[^a-z]", "", norm_txt)
             for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
                 if var_key in compact_lower:
                     mandal = m_canon
                     break
 
+        # 3. Fallback to 'Mandal(s) :' label while excluding school / polling center names
         if not mandal:
-            m_line = re.search(
-                r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
-                txt_p1,
-                re.IGNORECASE,
-            )
-            if m_line:
-                cand = m_line.group(1).split("\n")[0]
+            for match in re.finditer(r"\bmandal\s*\(?s?\)?\s*[:\-]?\s*([a-z][a-z\s]{1,35})", txt_p1 or "", re.I):
+                cand = match.group(1).split("\n")[0]
                 cand = re.split(
-                    r"\b(?:Revenue|Division|District|Part|Date|Page|Assembly|Polling|Zilla|Parishad|High|School)\b",
+                    r"\b(?:revenue|division|district|part|date|page|assembly|polling|zilla|parishad|high|school|room)\b",
                     cand,
-                    flags=re.IGNORECASE,
+                    flags=re.I,
                 )[0]
-                cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
+                cand = re.sub(r"[^A-Za-z\s]", " ", cand)
                 cand = re.sub(r"\s+", " ", cand).strip().title()
                 if (
                     len(cand) >= 3
@@ -620,8 +405,9 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
                     and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
                 ):
                     mandal = cand
+                    break
 
-        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", txt_p1, re.IGNORECASE)
+        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", txt_p1 or "", re.IGNORECASE)
         if part_line:
             part = part_line.group(1)
     except Exception:
@@ -1382,20 +1168,21 @@ def parse_aliases(txt):
 
 def main():
     st.set_page_config(
-        page_title="Graduate MLC Electoral Roll Console | Khammam",
+        page_title="Graduate MLC Electoral Roll Console | District Level",
         page_icon="🚗",
         layout="wide",
         initial_sidebar_state="collapsed",
     )
     inject_theme()
 
-    st.markdown("""
-    <div class="header-banner">
-        <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
-        <h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>
-        <p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), displays interactive graphics, and exports clean multi-sheet Excel / ZIP.</p>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown(
+        '<div class="header-banner">'
+        '<div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>'
+        "<h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>"
+        "<p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), displays interactive graphics, and exports clean multi-sheet Excel / ZIP.</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
 
     with st.sidebar:
         st.header("Extraction & Purification Settings")
