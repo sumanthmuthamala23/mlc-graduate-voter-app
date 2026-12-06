@@ -2,7 +2,6 @@ streamlit
 pandas
 openpyxl
 opencv-python-headless
-pymupdf
 pytesseract
+pdf2image
 numpy
-pillow
