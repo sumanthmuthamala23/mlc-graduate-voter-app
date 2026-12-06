@@ -10,7 +10,7 @@ Pipeline:
      Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
   6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
   7. Render interactive graphics (Plotly charts + optional 3D PyDeck view), bottom-left
-     flag animation/video, and export styled Excel (.xlsx) / Compressed (.zip)
+     BRS Flag.mp4 player, and export styled Excel (.xlsx) / Compressed (.zip)
 """
 import io
 import os
@@ -62,7 +62,6 @@ OUT_COLS = [
     "EPIC Number of AC (if any)",
 ]
 
-# All 21 official Mandals of Khammam District (longest / multi-word checked first)
 KHAMMAM_DISTRICT_MANDALS = [
     "Khammam Rural",
     "Khammam Urban",
@@ -105,7 +104,7 @@ MANDAL_VARIANT_MAP = {
     "tirumalayaplem": "Tirumalayapalem",
 }
 
-DEFAULT_ALIASES = ""  # Optional shortcuts, one per line: wrong spelling = Right Village
+DEFAULT_ALIASES = ""
 
 NOT_A_VILLAGE = {
     "khammam", "telangana", "india", "village", "mandal", "mandalam", "post", "road",
@@ -195,7 +194,7 @@ NOT_NAME_START = re.compile(
 
 
 # =====================================================================================
-# PERSISTENT BACKGROUND, BOTTOM-LEFT FLAG & ANIMATED STYLING
+# PERSISTENT BACKGROUND, BOTTOM-LEFT BRS FLAG & ANIMATED STYLING
 # =====================================================================================
 def get_background_css() -> str:
     cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
@@ -203,6 +202,7 @@ def get_background_css() -> str:
         for candidate in [
             "MLC Graduates console background.png",
             "MLC Graduates console background.jpg",
+            "brs_banner_bg.png",
             "1984448.png",
             "background.png",
         ]:
@@ -232,24 +232,20 @@ def get_background_css() -> str:
 
 
 def get_bottom_left_flag_html() -> str:
-    """
-    Renders a clean waving flag at bottom-left (above the credit bar).
-    Uses a local custom video file if 'custom_flag.webm' or 'custom_flag.mp4' is placed in the repo;
-    otherwise renders a crisp CSS-animated waving pink/gold flag graphic.
-    """
-    for vid_candidate in ["custom_flag.webm", "custom_flag.mp4", "flag_wave.webm"]:
+    """Renders BRS Flag.mp4 (if present in repo) at bottom-left, or a waving flag fallback."""
+    for vid_candidate in ["BRS Flag.mp4", "BRS Flag.webm", "custom_flag.webm", "custom_flag.mp4", "flag_wave.webm"]:
         if os.path.exists(vid_candidate):
-            mime = "video/webm" if vid_candidate.endswith(".webm") else "video/mp4"
+            mime = "video/webm" if vid_candidate.lower().endswith(".webm") else "video/mp4"
             with open(vid_candidate, "rb") as vf:
                 b64_vid = _b64.b64encode(vf.read()).decode("utf-8")
             return f"""
-            <div class="bl-flag-wrap" title="Party Flag">
+            <div class="bl-flag-wrap" title="BRS Flag">
                 <video autoplay loop muted playsinline src="data:{mime};base64,{b64_vid}"></video>
             </div>
             """
 
     return """
-    <div class="bl-flag-wrap" title="Telangana Pink &amp; Gold Flag">
+    <div class="bl-flag-wrap" title="BRS Flag">
         <div class="flag-pole"></div>
         <div class="waving-flag-sheet">
             <div class="flag-top-stripe"></div>
@@ -314,7 +310,7 @@ def inject_theme():
             100% {{ transform: skewY(-3deg) scaleX(1); border-radius: 3px 14px 12px 3px; }}
         }}
 
-        /* Bottom-Left Flag Widget (Above Credit Bar, Clear of Portraits) */
+        /* Bottom-Left Flag Player (Above Credit Bar, Clear of Portraits) */
         .bl-flag-wrap {{
             position: fixed;
             bottom: 58px;
@@ -327,8 +323,8 @@ def inject_theme():
             filter: drop-shadow(0 6px 14px rgba(136, 14, 79, 0.35));
         }}
         .bl-flag-wrap video {{
-            width: 156px;
-            height: 92px;
+            width: 164px;
+            height: 96px;
             object-fit: cover;
             border-radius: 12px;
             border: 2px solid #FDE047;
@@ -591,13 +587,11 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
         flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
-        # 1. Match against all 21 Khammam District Mandals (longest / multi-word first)
         for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
             if re.search(r"\b" + re.escape(m_canon.lower()) + r"\b", flat_lower):
                 mandal = m_canon
                 break
 
-        # 2. Match common spelling variants
         if not mandal:
             compact_lower = re.sub(r"[^a-z]", "", flat_lower)
             for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
@@ -605,7 +599,6 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
                     mandal = m_canon
                     break
 
-        # 3. Fallback to 'Mandal(s) :' line while strictly rejecting school/polling center names
         if not mandal:
             m_line = re.search(
                 r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
@@ -922,18 +915,13 @@ def tidy_address(lines):
             txt += t
         else:
             txt += (" " if txt else "") + t
-
-    txt = re.sub(r"^[\|\[\]\{\}\"\'\~\`\:\;]+", "", txt).strip()
     door = re.match(r"\s*([0-9][0-9A-Za-z/\-]*)", txt)
     if door:
-        again = txt.find(door.group(1), len(door.group(1)) + 3)
+        again = txt.find(door.group(1), len(door.group(1)) + 2)
         if again > 0:
             txt = txt[:again]
-
-    txt = re.sub(r"(?:\s+(?:[A-Z]{1,2}|[a-z]{1,2}|[\"\'\)\]]+))+$", "", txt).strip()
     txt = re.sub(r"\s*,\s*", ", ", txt)
-    txt = re.sub(r",+", ",", txt)
-    return re.sub(r"\s+", " ", txt).strip(" ,;-")
+    return re.sub(r"\s+", " ", txt).strip(" ,")
 
 
 def tidy_sl(lines):
@@ -1394,7 +1382,7 @@ def parse_aliases(txt):
 
 def main():
     st.set_page_config(
-        page_title="Graduate MLC Electoral Roll Console | District Level",
+        page_title="Graduate MLC Electoral Roll Console | Khammam",
         page_icon="🚗",
         layout="wide",
         initial_sidebar_state="collapsed",
