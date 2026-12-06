@@ -1,14 +1,16 @@
 """
 Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
 -----------------------------------------------------------------------
-Lightweight, direct extraction & purification pipeline:
-  1. Enable persistent background image + clean card styling
-  2. Read Page 1 to auto-detect Mandal & Part No. (editable)
-  3. Render pages via PyMuPDF (fitz) with safe fallback
-  4. Detect table grid lines with OpenCV -> OCR each cell's English block cleanly
+Pipeline:
+  1. Inspect Page 1 of each PDF to auto-detect Mandal & Part No. (with manual override)
+  2. Render PDF pages at configurable DPI
+  3. Detect table grid lines with OpenCV -> isolate every cell cleanly
+  4. Extract the English block of each cell (separating Telugu script below)
   5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
      Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
-  6. Normalize villages & hamlets and export clean Excel (.xlsx) / ZIP (.zip)
+  6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
+  7. Export styled Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
+     per-village tabs, and Review
 """
 import io
 import os
@@ -28,15 +30,9 @@ import numpy as np
 import pandas as pd
 import pytesseract
 from pytesseract import Output
+from pdf2image import convert_from_path, pdfinfo_from_path
 from PIL import Image
 import streamlit as st
-
-try:
-    import fitz  # PyMuPDF
-    HAS_FITZ = True
-except ImportError:
-    fitz = None
-    HAS_FITZ = False
 
 # =====================================================================================
 # 0. CONSTANTS & CANONICAL VOCABULARIES
@@ -96,13 +92,13 @@ MANDAL_VARIANT_MAP = {
     "tirumalayaplem": "Tirumalayapalem",
 }
 
-DEFAULT_ALIASES = ""
+DEFAULT_ALIASES = ""  # Optional shortcuts, one per line: wrong spelling = Right Village
 
 NOT_A_VILLAGE = {
     "khammam", "telangana", "india", "village", "mandal", "mandalam", "post", "road",
     "street", "colony", "near", "main", "bazar", "bazaar", "temple", "school",
     "center", "centre", "dist", "district", "gp", "hno", "ward", "blocks",
-    "division", "revenue", "constituency", "graduates", "electoral", "roll",
+    "division", "revenue", "constituency", "graduates", "electoral", "roll"
 }
 
 SEED_OCCUPATIONS = [
@@ -186,7 +182,7 @@ NOT_NAME_START = re.compile(
 
 
 # =====================================================================================
-# BACKGROUND IMAGE & CLEAN CARD STYLING
+# PERSISTENT BACKGROUND & ANIMATED STYLING
 # =====================================================================================
 def get_background_css() -> str:
     import base64 as _b64
@@ -196,7 +192,6 @@ def get_background_css() -> str:
         for candidate in [
             "MLC Graduates console background.png",
             "MLC Graduates console background.jpg",
-            "brs_banner_bg.png",
             "1984448.png",
             "background.png",
         ]:
@@ -205,7 +200,7 @@ def get_background_css() -> str:
                     with Image.open(candidate) as im:
                         rgb = im.convert("RGB")
                         rgb.thumbnail((1440, 810), Image.Resampling.LANCZOS)
-                        rgb.save(cached_jpg, format="JPEG", quality=80, optimize=True)
+                        rgb.save(cached_jpg, format="JPEG", quality=78, optimize=True)
                 except Exception:
                     pass
                 break
@@ -213,30 +208,174 @@ def get_background_css() -> str:
     if os.path.exists(cached_jpg):
         with open(cached_jpg, "rb") as f:
             b64_bg = _b64.b64encode(f.read()).decode("utf-8")
-        return (
-            f'background-image: url("data:image/jpeg;base64,{b64_bg}") !important;'
-            "background-size: cover !important;"
-            "background-position: center center !important;"
-            "background-repeat: no-repeat !important;"
-            "background-attachment: fixed !important;"
-        )
-    return "background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;"
+        return f"""
+            background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
+            background-size: cover !important;
+            background-position: center center !important;
+            background-repeat: no-repeat !important;
+            background-attachment: fixed !important;
+        """
+    return """
+        background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
+    """
 
 
-def inject_background_style():
+def inject_theme():
     bg_css = get_background_css()
-    st.markdown(
-        "<style>"
-        ".stApp {" + bg_css + "}"
-        "[data-testid='stAppViewContainer'], [data-testid='stMain'], section.main {background: transparent !important;}"
-        "header[data-testid='stHeader'] {background: transparent !important;}"
-        ".main .block-container, [data-testid='stMainBlockContainer'] {max-width: 980px !important; padding-top: 1.8rem !important; padding-bottom: 4.5rem !important;}"
-        "[data-testid='stFileUploader'], [data-testid='stExpander'], div[data-testid='stMetric'], [data-testid='stDataFrame'] {"
-        "background: rgba(255, 255, 255, 0.92) !important; border-radius: 12px !important;}"
-        ".credit-footer {text-align: center; font-weight: 700; margin-top: 24px; padding: 8px 14px; background: rgba(255, 255, 255, 0.88); border-radius: 10px;}"
-        "</style>",
-        unsafe_allow_html=True,
-    )
+    st.markdown(f"""
+    <style>
+        .stApp {{
+            {bg_css}
+            filter: brightness(1.03) saturate(1.06);
+        }}
+        [data-testid="stAppViewContainer"],
+        [data-testid="stMain"],
+        section.main {{
+            background: transparent !important;
+        }}
+        [data-testid="stAppViewBlockContainer"],
+        .main,
+        div[data-stale="true"],
+        [data-stale="true"] {{
+            opacity: 1 !important;
+            filter: none !important;
+            transition: none !important;
+        }}
+        header[data-testid="stHeader"] {{
+            background: transparent !important;
+        }}
+        .main .block-container,
+        [data-testid="stMainBlockContainer"] {{
+            max-width: 980px !important;
+            padding-top: 2.0rem !important;
+            padding-bottom: 5.5rem !important;
+            position: relative !important;
+            z-index: 10 !important;
+        }}
+        @keyframes fadeSlideUp {{
+            0% {{ opacity: 0; transform: translateY(14px); }}
+            100% {{ opacity: 1; transform: translateY(0); }}
+        }}
+        @keyframes goldBorderGlow {{
+            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
+            50% {{ box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85); }}
+            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
+        }}
+        @keyframes shimmerSweep {{
+            0% {{ background-position: -200% center; }}
+            100% {{ background-position: 200% center; }}
+        }}
+        .header-banner {{
+            background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
+            backdrop-filter: blur(12px) !important;
+            -webkit-backdrop-filter: blur(12px) !important;
+            border: 2.5px solid #F59E0B !important;
+            border-left: 9px solid #E61A8D !important;
+            border-radius: 18px;
+            padding: 18px 24px;
+            margin-bottom: 16px;
+            animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;
+        }}
+        .header-badge {{
+            display: inline-block;
+            background: linear-gradient(90deg, #E61A8D, #AD1457, #E61A8D);
+            background-size: 200% auto;
+            color: #FFFFFF;
+            font-size: 11.5px;
+            font-weight: 800;
+            letter-spacing: 0.9px;
+            padding: 4px 14px;
+            border-radius: 20px;
+            border: 1.5px solid #FDE047;
+            margin-bottom: 8px;
+            text-transform: uppercase;
+            animation: shimmerSweep 2.8s linear infinite;
+        }}
+        .header-banner h2 {{
+            margin: 0;
+            color: #880E4F !important;
+            font-weight: 900;
+            font-size: 22px;
+        }}
+        .header-banner p {{
+            margin: 6px 0 0 0;
+            color: #1E293B !important;
+            font-size: 13.5px;
+            font-weight: 600;
+        }}
+        [data-testid="stFileUploader"], [data-testid="stExpander"] {{
+            background: rgba(255, 255, 255, 0.92) !important;
+            backdrop-filter: blur(10px) !important;
+            border: 2px dashed #E61A8D !important;
+            border-radius: 16px !important;
+            padding: 12px 16px !important;
+            box-shadow: 0 6px 22px rgba(230, 26, 141, 0.16) !important;
+            margin-bottom: 14px !important;
+        }}
+        div[data-testid="stMetric"] {{
+            background: rgba(255, 255, 255, 0.92) !important;
+            border: 1.5px solid #F59E0B !important;
+            border-left: 5px solid #E61A8D !important;
+            border-radius: 14px;
+            padding: 14px 16px;
+            box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);
+        }}
+        div[data-testid="stMetricLabel"] p {{
+            color: #475569 !important;
+            font-weight: 800 !important;
+        }}
+        div[data-testid="stMetricValue"] {{
+            color: #C2185B !important;
+            font-weight: 900 !important;
+        }}
+        [data-testid="stDataFrame"], [data-testid="stDataEditor"] {{
+            background: rgba(255, 255, 255, 0.95) !important;
+            border-radius: 14px !important;
+            border: 2px solid #F48FB1 !important;
+            padding: 6px !important;
+            box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;
+        }}
+        div.stButton > button, div.stDownloadButton > button {{
+            background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important;
+            background-size: 200% auto !important;
+            color: #FFFFFF !important;
+            font-weight: 800 !important;
+            font-size: 14.5px !important;
+            border-radius: 12px !important;
+            border: 2px solid #FDE047 !important;
+            padding: 12px 22px !important;
+            box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;
+        }}
+        .persistent-credit-bar {{
+            position: fixed;
+            bottom: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 9999;
+            background: linear-gradient(90deg, #880E4F 0%, #C2185B 50%, #880E4F 100%);
+            background-size: 200% auto;
+            color: #FFFFFF !important;
+            padding: 9px 26px;
+            border-radius: 30px;
+            border: 2px solid #FDE047;
+            font-size: 14px;
+            font-weight: 800;
+            letter-spacing: 0.6px;
+            box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6);
+            animation: shimmerSweep 4s linear infinite;
+            white-space: nowrap;
+        }}
+        .persistent-credit-bar span {{
+            color: #FDE047 !important;
+            font-weight: 900;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }}
+    </style>
+    <div class="persistent-credit-bar">
+        Designed and Developed by - <span>SUMANTH MUTHAMALA</span>
+    </div>
+    """, unsafe_allow_html=True)
 
 
 # =====================================================================================
@@ -313,66 +452,49 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
     return out
 
 
-def get_pdf_page_count(pdf_path: str) -> int:
-    if HAS_FITZ:
-        with fitz.open(pdf_path) as doc:
-            return len(doc)
-    from pdf2image import pdfinfo_from_path
-    return int(pdfinfo_from_path(pdf_path)["Pages"])
-
-
-def render_page_bgr_safe(pdf_path: str, page_no_1indexed: int, dpi: int) -> np.ndarray:
-    if HAS_FITZ:
-        with fitz.open(pdf_path) as doc:
-            page = doc[page_no_1indexed - 1]
-            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB)
-            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
-            return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
-    from pdf2image import convert_from_path
-    pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no_1indexed, last_page=page_no_1indexed)[0]
-    return cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-
-
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
-    """Extracts Mandal name and Part No. from Page 1 of the PDF without using school/center names."""
+    """
+    Extracts Mandal name and Part No. from Page 1 of the PDF without mistaking a
+    school or polling center name (e.g. 'Zilla Parishad High School') for the Mandal.
+    """
     mandal, part = "", ""
     base = os.path.splitext(filename)[0]
-    p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})(?:_\d+)?$", base, re.IGNORECASE)
+    p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})$", base, re.IGNORECASE)
     if p_match:
         part = p_match.group(1)
 
     try:
-        native_txt = ""
-        if HAS_FITZ:
-            with fitz.open(pdf_path) as doc:
-                if len(doc) > 0:
-                    native_txt = doc[0].get_text() or ""
-        img_p1 = render_page_bgr_safe(pdf_path, 1, 180)
-        ocr_txt = pytesseract.image_to_string(img_p1, lang="eng", config="--psm 6")
-        combined = f"{native_txt}\n{ocr_txt}"
-        norm_txt = re.sub(r"[^a-z0-9]+", " ", combined.lower())
-        norm_txt = re.sub(r"\s+", " ", norm_txt).strip()
+        pil_p1 = convert_from_path(pdf_path, dpi=220, first_page=1, last_page=1)[0]
+        txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
+        flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
-        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=lambda x: (-len(x.split()), -len(x))):
-            m_norm = re.sub(r"[^a-z0-9]+", " ", m_canon.lower()).strip()
-            if re.search(r"\b" + re.escape(m_norm) + r"\b", norm_txt):
+        # 1. Match against Khammam District Mandals (longest / multi-word names first)
+        for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
+            if re.search(r"\b" + re.escape(m_canon.lower()) + r"\b", flat_lower):
                 mandal = m_canon
                 break
 
+        # 2. Match variant/OCR spellings
         if not mandal:
-            compact_lower = re.sub(r"[^a-z]", "", norm_txt)
+            compact_lower = re.sub(r"[^a-z]", "", flat_lower)
             for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
                 if var_key in compact_lower:
                     mandal = m_canon
                     break
 
+        # 3. Fallback: parse text after 'Mandal(s) :' while rejecting school / polling center names
         if not mandal:
-            for match in re.finditer(r"\bmandal\s*\(?s?\)?\s*[:\-]?\s*([a-z][a-z\s]{1,35})", combined, re.I):
-                cand = match.group(1).split("\n")[0]
+            m_line = re.search(
+                r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
+                txt_p1,
+                re.IGNORECASE,
+            )
+            if m_line:
+                cand = m_line.group(1).split("\n")[0]
                 cand = re.split(
-                    r"\b(?:revenue|division|district|part|date|page|assembly|polling|zilla|parishad|high|school|room)\b",
+                    r"\b(?:Revenue|Division|District|Part|Date|Page|Assembly|Polling|Zilla|Parishad|High|School)\b",
                     cand,
-                    flags=re.I,
+                    flags=re.IGNORECASE,
                 )[0]
                 cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
                 cand = re.sub(r"\s+", " ", cand).strip().title()
@@ -382,9 +504,8 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
                     and not re.search(r"\b(school|high|zilla|parishad|room|polling|station)\b", cand, re.I)
                 ):
                     mandal = cand
-                    break
 
-        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", combined, re.IGNORECASE)
+        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", txt_p1, re.IGNORECASE)
         if part_line:
             part = part_line.group(1)
     except Exception:
@@ -536,7 +657,8 @@ def read_page(img):
 def process_page(args):
     pdf_path, page_no, dpi = args
     try:
-        img = render_page_bgr_safe(pdf_path, page_no, dpi)
+        pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no, last_page=page_no)[0]
+        img = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
         rows = read_page(img)
         for r in rows:
             r["page"] = page_no
@@ -1041,20 +1163,32 @@ def parse_aliases(txt):
 
 
 def main():
-    st.set_page_config(page_title="Voter Roll Purifier", layout="wide")
-    inject_background_style()
-    st.title("Voter roll PDFs → purified Excel")
+    st.set_page_config(
+        page_title="Graduate MLC Electoral Roll Console | Khammam",
+        page_icon="🚗",
+        layout="wide",
+        initial_sidebar_state="collapsed",
+    )
+    inject_theme()
+
+    st.markdown("""
+    <div class="header-banner">
+        <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
+        <h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>
+        <p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), and exports clean multi-sheet Excel / ZIP.</p>
+    </div>
+    """, unsafe_allow_html=True)
 
     with st.sidebar:
-        st.header("Settings")
-        dpi = st.select_slider("OCR resolution (dpi)", [200, 250, 300], 250)
+        st.header("Extraction & Purification Settings")
+        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300)
         workers = st.slider("Parallel workers", 1, max(1, os.cpu_count() or 1), max(1, (os.cpu_count() or 2) - 1))
         cutoff = st.slider(
             "Village match strictness", 0.70, 0.95, 0.82, 0.01,
-            help="Lower = more aggressive spelling correction",
+            help="Lower = more aggressive spelling correction"
         )
         auto = st.checkbox("Auto-discover villages from the PDF itself", True)
-        clean_text = st.checkbox("Also fix typos in Occupation / Qualification", True)
+        clean_text = st.checkbox("Standardize Qualification & Occupation spellings", True)
         st.caption("Optional master village list (CSV / XLSX / TXT). Columns: Village, and optionally Mandal.")
         mlist = st.file_uploader("Master village list", type=["csv", "xlsx", "xls", "txt"], label_visibility="collapsed")
         st.caption("Optional spelling shortcuts, one per line: wrong spelling = Right Village")
@@ -1066,40 +1200,38 @@ def main():
     aliases = parse_aliases(alias_txt)
 
     ups = st.file_uploader(
-        "Upload one or more scanned voter-list PDFs (Mandal & Part No. auto-read from Page 1)",
+        "📁 Upload one or more scanned voter-list PDFs (Mandal & Part No. auto-read from Page 1)",
         type="pdf",
         accept_multiple_files=True,
     )
     if not ups:
-        st.info("Upload one or more PDFs above. Mandal name and Part No. are read from Page 1 and can be edited below.")
+        st.info("Upload one or more PDFs above. Mandal name and Part No. are automatically read from Page 1 of each PDF and can be adjusted below.")
         return
 
     cfg = {}
     temp_paths = {}
-    page_counts = {}
     for u in ups:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
             f.write(u.getbuffer())
             tpath = f.name
         temp_paths[u.name] = tpath
-        page_counts[u.name] = get_pdf_page_count(tpath)
         auto_mandal, auto_part = extract_mandal_and_part_from_page1(tpath, u.name)
 
         c1, c2, c3 = st.columns([3, 3, 2])
-        mandal = c1.text_input(f"Mandal - {u.name}", auto_mandal, key=f"m_{u.name}")
+        mandal = c1.text_input(f"Mandal (from Page 1) - {u.name}", auto_mandal, key=f"m_{u.name}")
         part = c2.text_input(f"Part No. - {u.name}", auto_part, key=f"p_{u.name}")
-        c3.caption(f"{page_counts[u.name]} pages • {u.size / 1e6:.1f} MB")
+        c3.caption(f"{u.size / 1e6:.1f} MB")
         cfg[u.name] = (mandal.strip(), part.strip())
 
-    start_page_default = st.number_input("First page (Page 2 skips cover sheet)", min_value=1, value=2)
+    start_page_default = st.number_input("Start page (Page 2 skips cover page)", min_value=1, value=2)
     test_mode = st.checkbox("Test run: only 5 pages per PDF", False)
 
-    if st.button("Process all", type="primary"):
+    if st.button("⚡ Process all", type="primary"):
         st.session_state["raw"] = {}
         st.session_state["errors"] = []
         for u in ups:
             path = temp_paths[u.name]
-            n = page_counts[u.name]
+            n = pdfinfo_from_path(path)["Pages"]
             s_p = max(1, min(int(start_page_default), n))
             e_p = min(n, s_p + 4) if test_mode else n
             pages = list(range(s_p, e_p + 1))
@@ -1146,7 +1278,6 @@ def main():
 
         master = pd.concat(masters, ignore_index=True) if masters else pd.DataFrame(columns=OUT_COLS + ["Mandal", "Part No."])
         review = pd.concat(reviews, ignore_index=True) if reviews else pd.DataFrame()
-        summ = village_summary(master)
 
         male_cnt = int((master[OUT_COLS[8]] == "Male").sum()) if not master.empty else 0
         female_cnt = int((master[OUT_COLS[8]] == "Female").sum()) if not master.empty else 0
@@ -1160,7 +1291,7 @@ def main():
 
         t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
         t1.dataframe(master, use_container_width=True)
-        t2.dataframe(summ, use_container_width=True)
+        t2.dataframe(village_summary(master), use_container_width=True)
         t3.dataframe(review, use_container_width=True)
 
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -1169,7 +1300,7 @@ def main():
             fname, (m, r) = next(iter(per_file.items()))
             mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
             out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
-            st.download_button("Download Excel", to_excel(m, r), out_name, mime=mime)
+            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, use_container_width=True)
         else:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1178,16 +1309,12 @@ def main():
                     mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
                     z.writestr(f"{mand_tag or os.path.splitext(fname)[0]}_Purified.xlsx", to_excel(m, r))
             st.download_button(
-                "Download ZIP (district workbook + one Excel per PDF)",
+                "🗜️ Download ZIP (district workbook + one Excel per PDF)",
                 buf.getvalue(),
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
+                use_container_width=True,
             )
-
-    st.markdown(
-        '<div class="credit-footer">Designed and Developed by - SUMANTH MUTHAMALA</div>',
-        unsafe_allow_html=True,
-    )
 
 
 if __name__ == "__main__":
