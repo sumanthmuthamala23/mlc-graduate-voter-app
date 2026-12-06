@@ -5,5 +5,3 @@ opencv-python-headless
 pytesseract
 pdf2image
 numpy
-plotly
-pydeck
