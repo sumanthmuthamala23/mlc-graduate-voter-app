@@ -1,14 +1,15 @@
 """
-Graduate MLC Electoral Roll PDF -> Purified Village-Wise Excel Console
-----------------------------------------------------------------------
+Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
+-----------------------------------------------------------------------
 Pipeline:
-  1. Render PDF pages (default Page 2 to Last Page) at configurable DPI
-  2. Detect table grid lines with OpenCV -> isolate every cell with minimal border clipping
-  3. Extract English block of each cell (separating Telugu script below)
-  4. Purify all 10 columns: Sl.No., Name, Relation, Village/Hamlet, Address,
-     Qualification, Occupation, Date of Birth, Male/Female/Third Gender, and EPIC
-  5. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
-  6. Export styled Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
+  1. Inspect Page 1 of each PDF to auto-detect Mandal & Part No. (with manual override)
+  2. Render PDF pages at configurable DPI
+  3. Detect table grid lines with OpenCV -> isolate every cell cleanly
+  4. Extract the English block of each cell (separating Telugu script below)
+  5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
+     Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
+  6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
+  7. Export styled Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
      per-village tabs, and Review
 """
 import io
@@ -34,7 +35,7 @@ from PIL import Image
 import streamlit as st
 
 # =====================================================================================
-# 0. CONSTANTS & CANONICAL DICTIONARIES
+# 0. CONSTANTS & CANONICAL VOCABULARIES
 # =====================================================================================
 OUT_COLS = [
     "Sl.No.",
@@ -49,58 +50,13 @@ OUT_COLS = [
     "EPIC Number of AC (if any)",
 ]
 
-DEFAULT_VILLAGES = """Acharlagudem
-Ajay Thanda
-Ammagudem
-Anasagaram
-Ananthanagar
-Appalanarsimhapuram
-Aregudem
-Bhairavunipalli
-Bodulabanda
-Bodulagadda
-Budharam
-Chennaram
-Cheruvumadharam
-Gawalgudem
-Guvvalagudem
-Kattukacharam
-Konaigudem
-Kongara
-Koratlagudem
-Kotha Kothuru
-Mandrajupalli
-Mandrajupalli Thanda
-Mangapuram Thanda
-Motapuram
-Mujjugudem
-Nachepalli
-Nelakondapalli
-Painampalli
-Ramachandrapuram
-Rayagudem
-Sundaraiah Nagar
-Surdepally"""
-
-FALLBACK_NAMES = {"Nelakondapalli", "Enkoor", "Wyra", "Madhira", "Kalluru", "Sathupalli", "Palair"}
+DEFAULT_ALIASES = ""  # Optional shortcuts, one per line: wrong spelling = Right Village
 
 NOT_A_VILLAGE = {
     "khammam", "telangana", "india", "village", "mandal", "mandalam", "post", "road",
     "street", "colony", "near", "main", "bazar", "bazaar", "temple", "school",
-    "center", "centre", "dist", "district", "gp", "hno", "ward", "blocks"
-}
-
-ALIASES = {
-    "ithuru": "Kotha Kothuru",
-    "kothuru": "Kotha Kothuru",
-    "kothakothuru": "Kotha Kothuru",
-    "kattukancharam": "Kattukacharam",
-    "acharalagudam": "Acharlagudem",
-    "acharyagudem": "Acharlagudem",
-    "guvvalagudam": "Guvvalagudem",
-    "chennapur": "Chennaram",
-    "cheneram": "Chennaram",
-    "channaram": "Chennaram",
+    "center", "centre", "dist", "district", "gp", "hno", "ward", "blocks",
+    "division", "revenue", "constituency", "graduates", "electoral", "roll"
 }
 
 SEED_OCCUPATIONS = [
@@ -109,7 +65,7 @@ SEED_OCCUPATIONS = [
     "Teacher", "Business", "Software Engineer", "Employee", "Coolie", "Anganwadi Teacher",
     "Agriculture", "Private Teacher", "Government Teacher", "Pharmacist", "Labour",
     "Driver", "Advocate", "Lecturer", "Assistant Professor", "Police Constable", "Doctor",
-    "Nursing Officer", "Accountant", "Engineer", "Journalist", "Security Guard", "Chef"
+    "Nursing Officer", "Accountant", "Engineer", "Journalist", "Security Guard", "Chef",
 ]
 
 SEED_QUALIFICATIONS = [
@@ -117,7 +73,7 @@ SEED_QUALIFICATIONS = [
     "M Sc", "M Tech", "M B A", "M C A", "M A", "Diploma", "B Pharmacy", "M Pharmacy",
     "Post Graduation", "Bachelor Of Technology", "Bachelor Of Science",
     "Bachelor Of Commerce", "Bachelor Of Arts", "M Sc B Ed", "B Sc B Ed",
-    "B Sc Nursing", "G N M Nursing", "L L B", "M B B S", "Ph D", "B P Ed"
+    "B Sc Nursing", "G N M Nursing", "L L B", "M B B S", "Ph D", "B P Ed",
 ]
 
 CLIPPED_QUAL_MAP = {
@@ -175,6 +131,12 @@ CLIPPED_QUAL_MAP = {
 
 RELATIONS = ["Father", "Mother", "Husband", "Wife", "Other"]
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+GENDERS = ["Male", "Female", "Third Gender"]
+
+NOT_NAME_START = re.compile(
+    r"^(near|opp|opposite|behind|beside|ward|no|door|house|plot|flat|main|old|new)\b",
+    re.I,
+)
 
 
 # =====================================================================================
@@ -240,7 +202,7 @@ def inject_theme():
         }}
         .main .block-container,
         [data-testid="stMainBlockContainer"] {{
-            max-width: 960px !important;
+            max-width: 980px !important;
             padding-top: 2.0rem !important;
             padding-bottom: 5.5rem !important;
             position: relative !important;
@@ -373,10 +335,10 @@ def inject_theme():
 
 
 # =====================================================================================
-# 1. TEXT NORMALISATION HELPERS
+# 1. TEXT NORMALISATION & PAGE-1 MANDAL / PART EXTRACTION
 # =====================================================================================
 def norm_key(s: str) -> str:
-    """Spelling-insensitive key: Nelakondapally / Nelakondapalli / Nelakondapelly -> same key."""
+    """Spelling-insensitive key for village/hamlet/mandal deduplication."""
     s = re.sub(r"[^a-z ]", " ", (s or "").lower())
     for a, b in (
         ("pally", "palli"), ("pelly", "palli"), ("palle", "palli"), ("pali", "palli"),
@@ -386,8 +348,6 @@ def norm_key(s: str) -> str:
         ("bodula", "bodul"), ("aare", "are"), ("koratla", "koratl"), ("koretla", "koratl"),
     ):
         s = s.replace(a, b)
-    if s.startswith("ye"):
-        s = "e" + s[2:]
     return re.sub(r"\s+", "", s)
 
 
@@ -407,7 +367,6 @@ def tidy_name(s: str) -> str:
 
 
 def smart_title(s: str) -> str:
-    """Capitalise plain words but leave mixed-case / acronyms (BCom, MBA, B.Tech) as printed."""
     out = []
     for w in (s or "").split():
         w_clean = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9\.]+$", "", w)
@@ -448,6 +407,59 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
         cands = [a for a in anchors if _same_phrase(v, a)]
         out[v] = max(cands, key=lambda a: (a in seeds, sim(v.lower(), a.lower()), cnt[a])) if cands else v
     return out
+
+
+def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
+    """Extracts Mandal name and Part No. from Page 1 of the PDF/voter roll; falls back to filename if needed."""
+    mandal, part = "", ""
+
+    # 1. Part No. from filename (e.g. ..._P449.pdf or ..._551.pdf)
+    base = os.path.splitext(filename)[0]
+    p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})$", base, re.IGNORECASE)
+    if p_match:
+        part = p_match.group(1)
+
+    # 2. Render Page 1 and extract Mandal / Part No. from the cover summary sheet
+    try:
+        pil_p1 = convert_from_path(pdf_path, dpi=180, first_page=1, last_page=1)[0]
+        txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
+
+        # Look for Mandal / Mandal(s) line on Page 1
+        m_line = re.search(
+            r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
+            txt_p1,
+            re.IGNORECASE,
+        )
+        if m_line:
+            cand = m_line.group(1).split("\n")[0]
+            cand = re.split(r"\b(?:Revenue|Division|District|Part|Date|Page|Assembly|Polling)\b", cand, flags=re.IGNORECASE)[0]
+            cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
+            cand = re.sub(r"\s+", " ", cand).strip().title()
+            if len(cand) >= 2 and cand.lower() not in {"s", "of", "the", "khammam"}:
+                mandal = cand
+
+        # Look for polling station title like "449 - Enkoor" or "551- Nelakondapalli"
+        if not mandal:
+            ps_line = re.search(
+                r"\b\d{2,4}\s*[-–]\s*([A-Za-z][A-Za-z\s]{2,35})",
+                txt_p1,
+            )
+            if ps_line:
+                cand = ps_line.group(1).split("\n")[0]
+                cand = re.split(r"\b(?:Zilla|Parishad|High|School|Govt|Room|Mandal|District)\b", cand, flags=re.IGNORECASE)[0]
+                cand = re.sub(r"[^A-Za-z\s\-]", " ", cand)
+                cand = re.sub(r"\s+", " ", cand).strip().title()
+                if len(cand) >= 3:
+                    mandal = cand
+
+        # Look for Part No. on Page 1 if not found from filename
+        part_line = re.search(r"Part\s*No\.?\s*[:\-]?\s*(\d{1,4})", txt_p1, re.IGNORECASE)
+        if part_line:
+            part = part_line.group(1)
+    except Exception:
+        pass
+
+    return mandal, part
 
 
 # =====================================================================================
@@ -500,7 +512,7 @@ def _ocr_strip(strip, whitelist=None, min_conf=10):
         return None
     strip = cv2.copyMakeBorder(strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
     psm = 6 if strip.shape[0] > 90 else 7
-    cfg = f"--oem 1 --psm {psm}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
+    cfg = f"--psm {psm}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
     d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT)
     words = [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
     if not words or sum(c for _, c in words) / len(words) < min_conf:
@@ -653,19 +665,15 @@ def parse_relation(rel_names, rel_labels):
 def parse_gender(lines, relation):
     txt = " ".join(lines or []).strip()
     low = txt.lower()
-
     if "third" in low or "trans" in low:
         return "Third Gender", ""
-
     for w in re.findall(r"[A-Za-z]+", low):
         if w in {"male", "mal", "ale"} or closest(w, ["Male"], 0.78):
             return "Male", ""
         if w in {"female", "fem", "emale"} or closest(w, ["Female"], 0.75):
             return "Female", ""
-
     if relation == "Wife":
         return "Male", ""
-
     return "Female", ""
 
 
@@ -688,7 +696,6 @@ def clean_qualification_value(raw_lines):
     txt = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9\.]+$", "", txt).strip()
     if not txt:
         return None
-
     low_compact = re.sub(r"[^a-z]", "", txt.lower())
     if low_compact in CLIPPED_QUAL_MAP:
         return CLIPPED_QUAL_MAP[low_compact]
@@ -742,7 +749,6 @@ def tidy_address(lines):
             txt += (" " if txt else "") + t
 
     txt = re.sub(r"^[\|\[\]\{\}\"\'\~\`\:\;]+", "", txt).strip()
-
     door = re.match(r"\s*([0-9][0-9A-Za-z/\-]*)", txt)
     if door:
         again = txt.find(door.group(1), len(door.group(1)) + 3)
@@ -767,16 +773,18 @@ def tidy_sl(lines):
 # 4. VILLAGE PURIFICATION
 # =====================================================================================
 class VillageIndex:
-    def __init__(self, canon, cutoff=0.80):
-        self.canon = [c.strip() for c in canon if c.strip()]
+    def __init__(self, canon, cutoff=0.82, mandal="", aliases=None):
+        self.canon = list(dict.fromkeys(c.strip() for c in canon if c.strip()))
         self.keys = {c: norm_key(c) for c in self.canon}
         self.cutoff = cutoff
-        self.fallback = {c for c in self.canon if c in FALLBACK_NAMES}
-        self.aliases = {norm_key(k): v for k, v in ALIASES.items()}
+        self.mandal_key = norm_key(mandal)
+        self.fallback = {c for c, k in self.keys.items() if self.mandal_key and k == self.mandal_key}
+        self.not_village = {k for k in NOT_A_VILLAGE if k != self.mandal_key}
+        self.aliases = {norm_key(k): v for k, v in (aliases or {}).items()}
 
     def match_token(self, tok):
         k = norm_key(tok)
-        if len(k) < 5 or k in NOT_A_VILLAGE:
+        if len(k) < 5 or k in self.not_village:
             return None, 0.0
         if k in self.aliases:
             return self.aliases[k], 1.0
@@ -833,29 +841,51 @@ class VillageIndex:
         return "", 0.0, "village not matched"
 
 
-def discover_villages(addresses, known, min_count=3):
+def clean_candidate(tok):
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z .'\-]{4,}", tok or "")) and not NOT_NAME_START.match(tok)
+
+
+def discover_villages(addresses, known, min_count=2, exclude=NOT_A_VILLAGE):
     known_keys = [norm_key(k) for k in known]
     groups = defaultdict(Counter)
     for a in addresses:
         toks = [t.strip() for t in re.split(r"[,;]", a or "") if t.strip()]
-        if len(toks) > 1 and re.fullmatch(r"[A-Za-z ]{5,}", toks[1]) and norm_key(toks[1]) not in NOT_A_VILLAGE:
+        if len(toks) > 1 and clean_candidate(toks[1]) and norm_key(toks[1]) not in exclude:
             groups[norm_key(toks[1])][toks[1].title()] += 1
-    found = []
-    for k, c in groups.items():
-        if sum(c.values()) >= min_count and all(sim(k, kk) < 0.82 for kk in known_keys):
-            found.append(c.most_common(1)[0][0])
-    return found
+    ranked = sorted(groups.items(), key=lambda kv: -sum(kv[1].values()))
+    merged = []
+    for k, c in ranked:
+        for m in merged:
+            if sim(k, m[0]) >= 0.82:
+                m[1].update(c)
+                break
+        else:
+            merged.append([k, Counter(c)])
+    return [
+        m[1].most_common(1)[0][0]
+        for m in merged
+        if sum(m[1].values()) >= min_count and all(sim(m[0], kk) < 0.82 for kk in known_keys)
+    ]
 
 
 # =====================================================================================
 # 5. ASSEMBLE RAW -> CLEAN DATAFRAME
 # =====================================================================================
-def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_text=True):
+def build_dataframe(
+    raw_rows,
+    villages,
+    cutoff=0.82,
+    auto_discover=True,
+    clean_text=True,
+    mandal="",
+    part="",
+    aliases=None,
+):
     recs = []
     for r in raw_rows:
         sl = tidy_sl(r["sl"])
         name = tidy_name(" ".join(r["name"]))
-        if not name or len(name) < 3 or re.search(r"mother roll|photo electoral|electoral roll|date of publication", name, re.I):
+        if not name or len(name) < 3 or re.search(r"mother roll|photo electoral|electoral roll", name, re.I):
             continue
         rel_name, relation = parse_relation(r["rel_name"], r["rel_label"])
         dob, dflag = parse_dob(r["dob"])
@@ -864,8 +894,8 @@ def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_t
             if d2 and not f2:
                 dob, dflag = d2, ""
         gender, gflag = parse_gender(r["gen"], relation)
-        qual_clean = clean_qualification_value(r["qual"])
-        occ_clean = clean_occupation_value(r["occ"])
+        qual_val = clean_qualification_value(r["qual"]) if clean_text else (smart_title(" ".join(r["qual"])) or None)
+        occ_val = clean_occupation_value(r["occ"]) if clean_text else (smart_title(" ".join(r["occ"])) or None)
 
         recs.append(dict(
             _page=r["page"],
@@ -873,8 +903,8 @@ def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_t
             name=name,
             rel=f"{rel_name} ({relation})" if rel_name and relation else (rel_name or None),
             addr=tidy_address(r["addr"]),
-            qual=qual_clean,
-            occ=occ_clean,
+            qual=qual_val,
+            occ=occ_val,
             dob=dob,
             gender=gender,
             epic=parse_epic(r["epic"]),
@@ -883,7 +913,7 @@ def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_t
 
     df = pd.DataFrame(recs)
     if df.empty:
-        return pd.DataFrame(columns=OUT_COLS), pd.DataFrame()
+        return pd.DataFrame(columns=OUT_COLS + ["Mandal", "Part No."]), pd.DataFrame()
 
     df = df.reset_index(drop=True)
     for i in range(len(df)):
@@ -901,12 +931,28 @@ def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_t
 
     canon = list(villages)
     if auto_discover:
-        canon += discover_villages(df["addr"].tolist(), canon)
-    vi = VillageIndex(canon, cutoff)
+        canon += discover_villages(
+            df["addr"].tolist(),
+            canon,
+            exclude={k for k in NOT_A_VILLAGE if k != norm_key(mandal)},
+        )
+    if mandal and not any(norm_key(c) == norm_key(mandal) for c in canon):
+        canon.append(mandal.strip().title())
+
+    vi = VillageIndex(canon, cutoff, mandal, aliases)
     res = df["addr"].map(vi.purify)
-    df["village"] = [x[0] for x in res]
-    df["_vscore"] = [x[1] for x in res]
-    df["_flags"] = [f + ([x[2]] if x[2] else []) for f, x in zip(df["_flags"], res)]
+    villages_out, vflags = [], []
+    for addr, x in zip(df["addr"], res):
+        v, fl = x[0], ([x[2]] if x[2] else [])
+        if not v:
+            toks = [t.strip() for t in re.split(r"[,;]", addr or "") if t.strip()]
+            if len(toks) > 1 and clean_candidate(toks[1]) and norm_key(toks[1]) not in vi.not_village:
+                v, fl = tidy_name(toks[1]), ["village not in master list - verify"]
+        villages_out.append(v)
+        vflags.append(fl)
+
+    df["village"] = villages_out
+    df["_flags"] = [f + fl for f, fl in zip(df["_flags"], vflags)]
 
     out = pd.DataFrame({
         OUT_COLS[0]: df["sl"],
@@ -920,8 +966,13 @@ def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_t
         OUT_COLS[8]: df["gender"],
         OUT_COLS[9]: df["epic"],
     })
+    out["Mandal"] = mandal
+    out["Part No."] = part
+
     rv = df[df["_flags"].map(len) > 0].copy()
     review = pd.DataFrame({
+        "Mandal": mandal,
+        "Part No.": part,
         "Sl.No.": rv["sl"],
         "PDF Page": rv["_page"],
         "Name": rv["name"],
@@ -937,12 +988,22 @@ def build_dataframe(raw_rows, villages, cutoff=0.80, auto_discover=True, clean_t
 # 6. EXCEL WRITER
 # =====================================================================================
 def village_summary(master):
-    g = master.groupby(OUT_COLS[3], dropna=False)
+    if master is None or master.empty:
+        return pd.DataFrame(columns=[
+            "S.No.", "Village / Hamlet", "Total Voters",
+            "Male Voters", "Female Voters", "Third Gender", "Sl.No. Range"
+        ])
+    keys = (["Mandal"] if "Mandal" in master.columns and master["Mandal"].nunique() > 1 else []) + [OUT_COLS[3]]
+    g = master.groupby(keys, dropna=False)
     rows = []
     for v, d in g:
+        mand = None
+        if len(keys) == 2:
+            mand, v = v
         gcol = d[OUT_COLS[8]]
         rows.append({
-            "Village / Hamlet": v if isinstance(v, str) else "(Unmatched)",
+            **({"Mandal": mand} if mand is not None else {}),
+            "Village / Hamlet": v if isinstance(v, str) and v.strip() else "(Unmatched)",
             "Total Voters": len(d),
             "Male Voters": int((gcol == "Male").sum()),
             "Female Voters": int((gcol == "Female").sum()),
@@ -954,7 +1015,7 @@ def village_summary(master):
     return s
 
 
-def to_excel(master, review):
+def to_excel(master, review, village_sheets=True):
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
 
@@ -964,16 +1025,17 @@ def to_excel(master, review):
         master.to_excel(xw, sheet_name="Master_Roll", index=False)
         summ.to_excel(xw, sheet_name="Village_Summary", index=False)
         used = {"Master_Roll", "Village_Summary", "Review"}
-        for v in summ["Village / Hamlet"]:
-            if v == "(Unmatched)":
-                d = master[master[OUT_COLS[3]].isna()]
-            else:
-                d = master[master[OUT_COLS[3]] == v]
-            name = re.sub(r"[\[\]:*?/\\]", "", v)[:31] or "Village"
-            while name in used:
-                name = name[:28] + "_" + str(len(used))
-            used.add(name)
-            d.to_excel(xw, sheet_name=name, index=False)
+        if village_sheets and not summ.empty:
+            for v in summ["Village / Hamlet"].unique():
+                if v == "(Unmatched)":
+                    d = master[master[OUT_COLS[3]].isna() | (master[OUT_COLS[3]].astype(str).str.strip() == "")]
+                else:
+                    d = master[master[OUT_COLS[3]] == v]
+                name = re.sub(r"[\[\]:*?/\\]", "", str(v))[:31] or "Village"
+                while name in used:
+                    name = name[:28] + "_" + str(len(used))
+                used.add(name)
+                d.to_excel(xw, sheet_name=name, index=False)
         review.to_excel(xw, sheet_name="Review", index=False)
 
         head_fill = PatternFill("solid", fgColor="1F4E78")
@@ -1010,23 +1072,52 @@ def to_excel(master, review):
             for i, col in enumerate(ws.columns, 1):
                 w = max((len(str(c.value)) for c in col if c.value is not None), default=10)
                 ws.column_dimensions[get_column_letter(i)].width = min(max(w + 3, 12), 48)
-
-    return buf.getvalue()
-
-
-def to_zip(excel_bytes: bytes, excel_filename: str) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        zf.writestr(excel_filename, excel_bytes)
     return buf.getvalue()
 
 
 # =====================================================================================
-# 7. STREAMLIT UI
+# 7. MASTER LIST LOADER & STREAMLIT UI
 # =====================================================================================
+def load_master_list(upload):
+    name = upload.name.lower()
+    if name.endswith((".xlsx", ".xls")):
+        df = pd.read_excel(upload)
+    elif name.endswith(".csv"):
+        df = pd.read_csv(upload)
+    else:
+        lines = upload.getvalue().decode("utf-8", "ignore").splitlines()
+        return pd.DataFrame({"Village": [l.strip() for l in lines if l.strip()], "Mandal": ""})
+    cols = {c.lower().strip(): c for c in df.columns}
+    vcol = next((cols[c] for c in cols if "village" in c), df.columns[0])
+    mcol = next((cols[c] for c in cols if "mandal" in c or "block" in c), None)
+    out = pd.DataFrame({
+        "Village": df[vcol].astype(str).str.strip(),
+        "Mandal": df[mcol].astype(str).str.strip() if mcol else "",
+    })
+    return out[out["Village"].ne("") & out["Village"].ne("nan")]
+
+
+def villages_for(master_df, mandal):
+    if master_df is None or master_df.empty:
+        return []
+    mk = norm_key(mandal)
+    d = master_df[(master_df["Mandal"] == "") | (master_df["Mandal"].map(norm_key) == mk)]
+    return d["Village"].tolist()
+
+
+def parse_aliases(txt):
+    out = {}
+    for line in (txt or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip() and v.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
 def main():
     st.set_page_config(
-        page_title="Graduate MLC Electoral Roll Console | Khammam",
+        page_title="Graduate MLC Electoral Roll Console | District Level",
         page_icon="🚗",
         layout="wide",
         initial_sidebar_state="collapsed",
@@ -1036,8 +1127,8 @@ def main():
     st.markdown("""
     <div class="header-banner">
         <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
-        <h2>📊 Electoral Roll PDF to Purified Village-Wise Excel Console</h2>
-        <p>Extracts Page 2 to Last Page into 10 purified English columns with Male &amp; Female separation, clean Qualifications, Village/Hamlet tabs, and Review audit.</p>
+        <h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>
+        <p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), and exports clean multi-sheet Excel / ZIP.</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -1046,89 +1137,137 @@ def main():
         dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300)
         workers = st.slider("Parallel workers", 1, max(1, os.cpu_count() or 1), max(1, (os.cpu_count() or 2) - 1))
         cutoff = st.slider(
-            "Village match strictness", 0.70, 0.95, 0.80, 0.01,
+            "Village match strictness", 0.70, 0.95, 0.82, 0.01,
             help="Lower = more aggressive spelling correction"
         )
-        auto = st.checkbox("Auto-discover additional villages", True)
+        auto = st.checkbox("Auto-discover villages from the PDF itself", True)
         clean_text = st.checkbox("Standardize Qualification & Occupation spellings", True)
-        st.caption("Master Village / Hamlet List (editable, one per line)")
-        vtxt = st.text_area("Villages", DEFAULT_VILLAGES, height=320, label_visibility="collapsed")
+        st.caption("Optional master village list (CSV / XLSX / TXT). Columns: Village, and optionally Mandal.")
+        mlist = st.file_uploader("Master village list", type=["csv", "xlsx", "xls", "txt"], label_visibility="collapsed")
+        st.caption("Optional spelling shortcuts, one per line: wrong spelling = Right Village")
+        alias_txt = st.text_area("Aliases", DEFAULT_ALIASES, height=100, label_visibility="collapsed")
 
-    up = st.file_uploader("📁 Upload Source Electoral Roll PDF (Scanned)", type="pdf")
-    if not up:
-        st.info("Attach the electoral roll PDF above to begin.")
+    master_df = load_master_list(mlist) if mlist else None
+    if master_df is not None:
+        st.sidebar.success(f"{len(master_df)} villages loaded")
+    aliases = parse_aliases(alias_txt)
+
+    ups = st.file_uploader(
+        "📁 Upload one or more scanned voter-list PDFs (Mandal & Part No. auto-read from Page 1)",
+        type="pdf",
+        accept_multiple_files=True,
+    )
+    if not ups:
+        st.info("Upload one or more PDFs above. Mandal name and Part No. are automatically read from Page 1 of each PDF and can be adjusted below.")
         return
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
-        f.write(up.getbuffer())
-        path = f.name
+    cfg = {}
+    temp_paths = {}
+    for u in ups:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
+            f.write(u.getbuffer())
+            tpath = f.name
+        temp_paths[u.name] = tpath
+        auto_mandal, auto_part = extract_mandal_and_part_from_page1(tpath, u.name)
 
-    n = pdfinfo_from_path(path)["Pages"]
-    default_start = 2 if n > 1 else 1
-    c1, c2 = st.columns(2)
-    first = c1.number_input("First page (Page 2 skips cover sheet)", 1, n, default_start)
-    last = c2.number_input("Last page", 1, n, n)
+        c1, c2, c3 = st.columns([3, 3, 2])
+        mandal = c1.text_input(f"Mandal (from Page 1) - {u.name}", auto_mandal, key=f"m_{u.name}")
+        part = c2.text_input(f"Part No. - {u.name}", auto_part, key=f"p_{u.name}")
+        c3.caption(f"{u.size / 1e6:.1f} MB")
+        cfg[u.name] = (mandal.strip(), part.strip())
 
-    if st.button("⚡ Process & Purify Electoral Roll", type="primary"):
-        pages = list(range(int(first), int(last) + 1))
-        bar, status = st.progress(0.0), st.empty()
-        raw, errors, done = [], [], 0
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(process_page, (path, p, dpi)) for p in pages]
-            for fu in as_completed(futs):
-                p, rows, err = fu.result()
-                raw += rows
-                if err:
-                    errors.append((p, err))
-                done += 1
-                bar.progress(done / len(pages))
-                status.write(f"Processed Page {p} ({done}/{len(pages)})...")
-        st.session_state["raw"] = raw
-        st.session_state["errors"] = errors
-        st.session_state["pdf_name"] = up.name.rsplit(".", 1)[0]
+    start_page_default = st.number_input("Start page (Page 2 skips cover page)", min_value=1, value=2)
+    test_mode = st.checkbox("Test run: only 5 pages per PDF", False)
 
-    if "raw" in st.session_state:
-        villages = [v.strip() for v in vtxt.splitlines() if v.strip()]
-        master, review = build_dataframe(st.session_state["raw"], villages, cutoff, auto, clean_text)
-        for p, e in st.session_state.get("errors", []):
-            st.warning(f"Page {p} failed: {e}")
+    if st.button("⚡ Process all", type="primary"):
+        st.session_state["raw"] = {}
+        st.session_state["errors"] = []
+        for u in ups:
+            path = temp_paths[u.name]
+            n = pdfinfo_from_path(path)["Pages"]
+            s_p = max(1, min(int(start_page_default), n))
+            e_p = min(n, s_p + 4) if test_mode else n
+            pages = list(range(s_p, e_p + 1))
+            bar, status = st.progress(0.0), st.empty()
+            raw, done = [], 0
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(process_page, (path, p, dpi)) for p in pages]
+                for fu in as_completed(futs):
+                    p, rows, err = fu.result()
+                    raw += rows
+                    if err:
+                        st.session_state["errors"].append((u.name, p, err))
+                    done += 1
+                    bar.progress(done / max(1, len(pages)))
+                    status.write(f"{u.name}: page {p} done ({done}/{len(pages)})")
+            st.session_state["raw"][u.name] = raw
+
+    for tpath in temp_paths.values():
+        try:
+            os.unlink(tpath)
+        except Exception:
+            pass
+
+    if st.session_state.get("raw"):
+        masters, reviews, per_file = [], [], {}
+        for fname, raw in st.session_state["raw"].items():
+            mandal, part = cfg.get(fname, ("", ""))
+            m, r = build_dataframe(
+                raw,
+                villages_for(master_df, mandal),
+                cutoff,
+                auto,
+                clean_text,
+                mandal,
+                part,
+                aliases,
+            )
+            masters.append(m)
+            reviews.append(r)
+            per_file[fname] = (m, r)
+
+        for fname, p, e in st.session_state.get("errors", []):
+            st.warning(f"{fname} page {p} failed: {e}")
+
+        master = pd.concat(masters, ignore_index=True) if masters else pd.DataFrame(columns=OUT_COLS + ["Mandal", "Part No."])
+        review = pd.concat(reviews, ignore_index=True) if reviews else pd.DataFrame()
 
         male_cnt = int((master[OUT_COLS[8]] == "Male").sum()) if not master.empty else 0
         female_cnt = int((master[OUT_COLS[8]] == "Female").sum()) if not master.empty else 0
 
         m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Total Electors", f"{len(master):,}")
-        m2.metric("Male Voters", f"{male_cnt:,}")
-        m3.metric("Female Voters", f"{female_cnt:,}")
-        m4.metric("Villages / Hamlets", master["Village / Hamlet"].nunique() if not master.empty else 0)
-        m5.metric("Rows to Review", len(review))
+        m1.metric("PDFs", len(per_file))
+        m2.metric("Voters read", f"{len(master):,}")
+        m3.metric("Male / Female", f"{male_cnt:,} / {female_cnt:,}")
+        m4.metric("Villages", master.groupby(["Mandal", "Village / Hamlet"], dropna=False).ngroups if not master.empty else 0)
+        m5.metric("Rows to review", len(review))
 
-        t1, t2, t3 = st.tabs(["Master Roll", "Village Summary", "Review"])
+        t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
         t1.dataframe(master, use_container_width=True)
         t2.dataframe(village_summary(master), use_container_width=True)
         t3.dataframe(review, use_container_width=True)
 
-        base_name = st.session_state.get("pdf_name", "Purified_Voter_List")
+        mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ts = datetime.now().strftime("%Y%m%d_%H%M")
-        xlsx_name = f"{base_name}_Purified_{ts}.xlsx"
-        zip_name = f"{base_name}_Purified_{ts}.zip"
-        xlsx_bytes = to_excel(master, review)
-
-        d1, d2 = st.columns(2)
-        d1.download_button(
-            "📗 Download Purified Excel (.xlsx)",
-            xlsx_bytes,
-            file_name=xlsx_name,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
-        d2.download_button(
-            "🗜️ Download Compressed ZIP (.zip)",
-            to_zip(xlsx_bytes, xlsx_name),
-            file_name=zip_name,
-            mime="application/zip",
-            use_container_width=True,
-        )
+        if len(per_file) == 1:
+            fname, (m, r) = next(iter(per_file.items()))
+            mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
+            out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
+            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, use_container_width=True)
+        else:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(f"District_Combined_{ts}.xlsx", to_excel(master, review, village_sheets=False))
+                for fname, (m, r) in per_file.items():
+                    mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
+                    z.writestr(f"{mand_tag or os.path.splitext(fname)[0]}_Purified.xlsx", to_excel(m, r))
+            st.download_button(
+                "🗜️ Download ZIP (district workbook + one Excel per PDF)",
+                buf.getvalue(),
+                f"District_Voter_Lists_Purified_{ts}.zip",
+                mime="application/zip",
+                use_container_width=True,
+            )
 
 
 if __name__ == "__main__":
