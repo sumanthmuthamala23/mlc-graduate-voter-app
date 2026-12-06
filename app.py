@@ -20,6 +20,7 @@ import re
 import tempfile
 import difflib
 import zipfile
+import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -231,10 +232,6 @@ def inject_theme():
         @keyframes shimmerSweep {{
             0% {{ background-position: -200% center; }}
             100% {{ background-position: 200% center; }}
-        }}
-        @keyframes pulseGlow {{
-            0%, 100% {{ transform: scale(1); opacity: 0.9; }}
-            50% {{ transform: scale(1.08); opacity: 1; }}
         }}
         .header-banner {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
@@ -696,15 +693,17 @@ def parse_relation(rel_names, rel_labels):
 
 
 def parse_gender(lines, relation):
-    for t in lines or []:
-        for w in t.split():
-            g = closest(w, ["Male", "Female", "Third"], 0.7)
-            if g:
-                return ("Third Gender" if g == "Third" else g), ""
-    if relation == "Husband":
-        return "Female", "gender inferred from relation"
+    txt = " ".join(lines or []).strip()
+    low = txt.lower()
+    if "third" in low or "trans" in low:
+        return "Third Gender", ""
+    for w in re.findall(r"[A-Za-z]+", low):
+        if w in {"male", "mal", "ale"} or closest(w, ["Male"], 0.78):
+            return "Male", ""
+        if w in {"female", "fem", "emale"} or closest(w, ["Female"], 0.75):
+            return "Female", ""
     if relation == "Wife":
-        return "Male", "gender inferred from relation"
+        return "Male", ""
     return "Female", ""
 
 
@@ -1042,7 +1041,6 @@ def village_summary(master):
 
 
 def render_voter_graphics(master: pd.DataFrame, summ: pd.DataFrame):
-    """Renders transparent-background Plotly visuals and optional 3D PyDeck columns."""
     if master.empty:
         return
 
@@ -1107,7 +1105,6 @@ def render_voter_graphics(master: pd.DataFrame, summ: pd.DataFrame):
 
     if HAS_PYDECK and not summ.empty:
         with st.expander("🧊 3D Village Voter Density View (PyDeck)", expanded=False):
-            # Arrange villages in a clean grid around Khammam coordinates for 3D column inspection
             top_3d = summ.head(25).copy()
             coords = []
             for idx in range(len(top_3d)):
