@@ -182,7 +182,6 @@ MANDAL_VARIANT_MAP = {
     "tirumalayaplem": "Tirumalayapalem",
 }
 
-# Built-in canonical village/hamlet/thanda aliases so variants collapse cleanly
 BUILTIN_VILLAGE_ALIASES = {
     "peddathanda": "Peddathanda",
     "peddathand": "Peddathanda",
@@ -244,7 +243,6 @@ BUILTIN_VILLAGE_ALIASES = {
 
 DEFAULT_ALIASES = ""
 
-# Generic town/mandal/street words that must NEVER override a real village/hamlet/thanda
 GENERIC_PLACE_KEYS = {
     "khammam", "khammama", "khammmam", "khammamrural", "khammamurban",
     "khammamruralmandal", "khammamdt", "khammamdist", "khammamdistrict",
@@ -354,7 +352,7 @@ TESS_FLAGS = "--oem 1 -c tessedit_do_invert=0"
 
 
 # =====================================================================================
-# PERSISTENT BACKGROUND & ANIMATED STYLING
+# PERSISTENT BACKGROUND & STATIC STYLING (ANIMATIONS REMOVED)
 # =====================================================================================
 def get_background_css() -> str:
     cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
@@ -426,19 +424,6 @@ def inject_theme():
             position: relative !important;
             z-index: 10 !important;
         }}
-        @keyframes fadeSlideUp {{
-            0% {{ opacity: 0; transform: translateY(14px); }}
-            100% {{ opacity: 1; transform: translateY(0); }}
-        }}
-        @keyframes goldBorderGlow {{
-            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
-            50% {{ box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85); }}
-            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
-        }}
-        @keyframes shimmerSweep {{
-            0% {{ background-position: -200% center; }}
-            100% {{ background-position: 200% center; }}
-        }}
         .header-banner {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
             backdrop-filter: blur(12px) !important;
@@ -448,7 +433,7 @@ def inject_theme():
             border-radius: 18px;
             padding: 18px 24px;
             margin-bottom: 16px;
-            animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;
+            box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5);
         }}
         .header-badge {{
             display: inline-block;
@@ -463,7 +448,6 @@ def inject_theme():
             border: 1.5px solid #FDE047;
             margin-bottom: 8px;
             text-transform: uppercase;
-            animation: shimmerSweep 2.8s linear infinite;
         }}
         .header-banner h2 {{
             margin: 0;
@@ -536,7 +520,6 @@ def inject_theme():
             font-weight: 800;
             letter-spacing: 0.6px;
             box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6);
-            animation: shimmerSweep 4s linear infinite;
             white-space: nowrap;
         }}
         .persistent-credit-bar span {{
@@ -573,7 +556,6 @@ def sim(a: str, b: str) -> float:
 
 
 def _is_telugu_ocr_gibberish(word: str) -> bool:
-    """Rejects fake ASCII words produced when English Tesseract reads Telugu glyphs."""
     w = re.sub(r"[^A-Za-z]", "", word)
     if not w:
         return True
@@ -601,7 +583,6 @@ def _is_telugu_ocr_gibberish(word: str) -> bool:
 
 
 def tidy_name(s: str) -> str:
-    """Purifies Elector and Relation names to match Reference 3 cleanly."""
     s = re.sub(r"[\u0C00-\u0C7F]+", " ", s or "")
     s = re.sub(r"[^A-Za-z .'\-]", " ", s)
     s = re.sub(r"\s+", " ", s).strip(" .-'")
@@ -902,7 +883,6 @@ def read_page(img, dpi=220):
             cy1 = min(img.shape[0], y0 + int(rh * y_frac1))
             return img[cy0:cy1, x_start:x_end]
 
-        # 'head' mode stops right before the vertical gap separating English from Telugu script
         name_top = cell("name", 1, 2, 0.00, 0.48)
         rel_top = cell("rel", 1, 2, 0.00, 0.48)
         rel_bot = cell("rel", 1, 2, 0.72, 0.99)
@@ -1147,7 +1127,6 @@ class VillageIndex:
         self.cutoff = cutoff
         self.mandal_key = norm_key(mandal)
 
-        # Generic 'Khammam' / 'Khammam Rural' only used if NO specific village/hamlet/thanda is found
         self.generic_keys = set(GENERIC_PLACE_KEYS)
         if self.mandal_key:
             self.generic_keys.add(self.mandal_key)
@@ -1178,7 +1157,6 @@ class VillageIndex:
         if not (address or "").strip():
             return "", 0.0, "empty address"
 
-        # 1. Explicit Thanda detection anywhere in address (Peddathanda, Nadimithanda, Chinna Thanda, Padamati Thanda, etc.)
         thanda_m = re.search(
             r"\b([A-Za-z]{4,16})\s*(?:thanda|tanda|thand|tand)\b|\b([A-Za-z]{4,16}(?:thanda|tanda|thand|tand))\b",
             address,
@@ -1190,11 +1168,9 @@ class VillageIndex:
             if v_t:
                 return v_t, s_t, ""
 
-        # 2. Scan comma-separated segments (excluding generic 'Khammam' / 'Khammam Rural')
         toks = [t.strip() for t in re.split(r"[,;]", address) if t.strip()]
         best, bscore = None, 0.0
         for t in toks[1:] + toks[:1]:
-            # Check full segment first, then bigrams, then single words
             words = re.findall(r"[A-Za-z]{2,}", t)
             cands = [t] + [" ".join(words[i:i + 2]) for i in range(len(words) - 1)] + [w for w in words if len(w) >= 5]
             for c in cands:
@@ -1205,7 +1181,6 @@ class VillageIndex:
         if best:
             return best, bscore, "" if bscore >= 0.85 else "village fuzzy-matched"
 
-        # 3. Fallback to 'Khammam' if the address explicitly says Khammam / Khammam Rural / Khammam Urban
         if re.search(r"\bkhamm?am\b", address, re.IGNORECASE):
             return "Khammam", 0.90, ""
 
