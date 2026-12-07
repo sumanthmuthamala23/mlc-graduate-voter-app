@@ -1,0 +1,7 @@
+[server]
+maxUploadSize = 300
+fileWatcherType = "none"
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
