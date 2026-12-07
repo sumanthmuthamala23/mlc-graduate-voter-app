@@ -13,6 +13,9 @@ Pipeline:
      per-village tabs, and Review
 """
 import base64
+import hashlib
+import pickle
+import threading
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -33,6 +36,16 @@ from PIL import Image
 import pytesseract
 from pytesseract import Output
 import streamlit as st
+
+try:  # OPTIONAL fast OCR engine (persistent, no process start per call)
+    import tesserocr
+    HAVE_TESSEROCR = True
+except Exception:
+    tesserocr = None
+    HAVE_TESSEROCR = False
+
+OCR_VERSION = "v2"  # bump to invalidate the on-disk page cache after changing OCR logic
+CACHE_ROOT = os.path.join(tempfile.gettempdir(), "mlc_ocr_cache")
 
 # =====================================================================================
 # PAGE CONFIG (MUST BE CALLED ONCE BEFORE OTHER ST COMMANDS)
@@ -464,6 +477,11 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
     return out
 
 
+@st.cache_data(show_spinner=False)
+def cached_page1(digest: str, pdf_path: str, filename: str):
+    return extract_mandal_and_part_from_page1(pdf_path, filename)
+
+
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
     """Extracts Mandal name and Part No. from Page 1 without mistaking school/center names for Mandal."""
     mandal, part = "", ""
@@ -473,8 +491,8 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1)[0]
-        txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
+        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1, grayscale=True)[0]
+        txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config=f"--psm 6 {TESS_FLAGS}")
         flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
         for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
@@ -565,14 +583,54 @@ def _bands(cell, min_h=12, gap=7):
     return out
 
 
+_TLS = threading.local()
+TESS_FLAGS = "--oem 1 -c tessedit_do_invert=0"
+
+
+def _tess_api():
+    """One persistent tesserocr engine per thread (model loaded once, not per call)."""
+    api = getattr(_TLS, "api", None)
+    if api is None:
+        api = tesserocr.PyTessBaseAPI(lang="eng", oem=tesserocr.OEM.LSTM_ONLY)
+        api.SetVariable("tessedit_do_invert", "0")
+        _TLS.api = api
+    return api
+
+
+def _ocr_words(strip, psm, whitelist=None):
+    """Return [(word, confidence)] using the fastest engine available."""
+    global HAVE_TESSEROCR
+    if HAVE_TESSEROCR:
+        try:
+            api = _tess_api()
+            api.SetPageSegMode(tesserocr.PSM.SINGLE_BLOCK if psm == 6 else tesserocr.PSM.SINGLE_LINE)
+            api.SetVariable("tessedit_char_whitelist", whitelist or "")
+            api.SetImage(Image.fromarray(strip))
+            api.Recognize()
+            ri = api.GetIterator()
+            out = []
+            if ri is not None:
+                level = tesserocr.RIL.WORD
+                while True:
+                    w = ri.GetUTF8Text(level)
+                    if w and w.strip():
+                        out.append((w.strip(), float(ri.Confidence(level))))
+                    if not ri.Next(level):
+                        break
+            return out
+        except Exception:
+            HAVE_TESSEROCR = False  # engine unusable here -> stay on pytesseract from now on
+    cfg = f"--psm {psm} {TESS_FLAGS}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
+    d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT)
+    return [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
+
+
 def _ocr_strip(strip, whitelist=None, min_conf=10):
     if strip is None or strip.size == 0:
         return None
-    strip = cv2.copyMakeBorder(strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+    strip = cv2.copyMakeBorder(strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255 if strip.ndim == 2 else (255, 255, 255))
     psm = 6 if strip.shape[0] > 90 else 7
-    cfg = f"--psm {psm}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
-    d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT)
-    words = [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
+    words = _ocr_words(strip, psm, whitelist)
     if not words or sum(c for _, c in words) / len(words) < min_conf:
         return None
     txt = " ".join(t for t, _ in words)
@@ -581,7 +639,7 @@ def _ocr_strip(strip, whitelist=None, min_conf=10):
     return txt
 
 
-def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=35):
+def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=35, cache=None):
     bands = _bands(cell)
     if not bands:
         return []
@@ -596,7 +654,13 @@ def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=35):
         bands = keep
     lines = []
     for a, b in bands:
-        t = _ocr_strip(cell[max(0, a - 4):min(cell.shape[0], b + 5), :], whitelist, min_conf)
+        key = (a, b, whitelist, min_conf)
+        if cache is not None and key in cache:
+            t = cache[key]  # same band already read (e.g. relation head vs tail)
+        else:
+            t = _ocr_strip(cell[max(0, a - 4):min(cell.shape[0], b + 5), :], whitelist, min_conf)
+            if cache is not None:
+                cache[key] = t
         if t:
             lines.append(t)
     return lines
@@ -606,7 +670,7 @@ COL = dict(sl=0, name=1, rel=2, addr=3, qual=4, occ=5, dob=6, gen=7, epic=8)
 
 
 def _fallback_lines(cell, min_conf=0):
-    d = pytesseract.image_to_data(cell, lang="eng", config="--psm 6", output_type=Output.DICT)
+    d = pytesseract.image_to_data(cell, lang="eng", config=f"--psm 6 {TESS_FLAGS}", output_type=Output.DICT)
     lines = {}
     for i, t in enumerate(d["text"]):
         t = t.strip()
@@ -635,11 +699,12 @@ def read_page(img):
             x_end = min(img.shape[1], xs[c + 1] - right_pad)
             return img[y0:y1, x_start:x_end]
 
+        rel_cache = {}
         raw = dict(
             sl=cell_text(cell("sl", 6, 6), "all", "0123456789", 25),
             name=cell_text(cell("name", 1, 2)),
-            rel_name=cell_text(cell("rel", 1, 2)),
-            rel_label=cell_text(cell("rel", 1, 2), "tail"),
+            rel_name=cell_text(cell("rel", 1, 2), cache=rel_cache),
+            rel_label=cell_text(cell("rel", 1, 2), "tail", cache=rel_cache),
             addr=cell_text(cell("addr", 1, 2)),
             qual=cell_text(cell("qual", 1, 2)),
             occ=cell_text(cell("occ", 1, 2)),
@@ -660,14 +725,36 @@ def read_page(img):
     return rows
 
 
+def file_digest(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def process_page(args):
-    pdf_path, page_no, dpi = args
+    pdf_path, page_no, dpi, digest = args
+    cdir = os.path.join(CACHE_ROOT, f"{digest}_{dpi}_{OCR_VERSION}")
+    cfile = os.path.join(cdir, f"{page_no}.pkl")
     try:
-        pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no, last_page=page_no)[0]
-        img = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+        if os.path.exists(cfile):  # resume: page already read earlier
+            with open(cfile, "rb") as f:
+                return page_no, pickle.load(f), None
+    except Exception:
+        pass
+    try:
+        pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no, last_page=page_no, grayscale=True)[0]
+        img = np.array(pil.convert("L"))
         rows = read_page(img)
         for r in rows:
             r["page"] = page_no
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            with open(cfile, "wb") as f:
+                pickle.dump(rows, f)
+        except Exception:
+            pass
         return page_no, rows, None
     except Exception as e:
         return page_no, [], repr(e)
@@ -924,7 +1011,7 @@ def discover_villages(addresses, known, min_count=2, exclude=NOT_A_VILLAGE):
 # =====================================================================================
 # 5. ASSEMBLE RAW -> CLEAN DATAFRAME
 # =====================================================================================
-def build_dataframe(
+def _build_dataframe_impl(
     raw_rows,
     villages,
     cutoff=0.82,
@@ -1037,6 +1124,16 @@ def build_dataframe(
     return out, review
 
 
+def build_dataframe(raw_rows, villages, cutoff=0.82, auto_discover=True, clean_text=True, mandal="", part="", aliases=None):
+    """Cached wrapper: re-clicking widgets no longer re-runs the heavy fuzzy matching."""
+    key = hashlib.md5(pickle.dumps((raw_rows, list(villages), cutoff, auto_discover, clean_text, mandal, part,
+                                    sorted((aliases or {}).items())))).hexdigest()
+    store = st.session_state.setdefault("_df_cache", {})
+    if key not in store:
+        store[key] = _build_dataframe_impl(raw_rows, villages, cutoff, auto_discover, clean_text, mandal, part, aliases)
+    return store[key]
+
+
 # =====================================================================================
 # 6. EXCEL WRITER
 # =====================================================================================
@@ -1068,64 +1165,68 @@ def village_summary(master):
     return s
 
 
-def to_excel(master, review, village_sheets=True):
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
-
+def _to_excel_impl(master, review, village_sheets=True):
+    """xlsxwriter version: styles whole columns / ranges instead of every cell (5-10x faster)."""
     buf = io.BytesIO()
     summ = village_summary(master)
-    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        master.to_excel(xw, sheet_name="Master_Roll", index=False)
-        summ.to_excel(xw, sheet_name="Village_Summary", index=False)
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as xw:
+        wb = xw.book
+        hdr = wb.add_format({"bold": True, "font_color": "#FFFFFF", "bg_color": "#1F4E78", "align": "center",
+                             "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB",
+                             "font_name": "Calibri", "font_size": 11})
+        left = wb.add_format({"align": "left", "valign": "vcenter", "font_name": "Calibri", "font_size": 11})
+        center = wb.add_format({"align": "center", "valign": "vcenter", "font_name": "Calibri", "font_size": 11})
+        zebra = wb.add_format({"bg_color": "#F4F7FA", "border": 1, "border_color": "#D1D5DB"})
+        grid = wb.add_format({"border": 1, "border_color": "#D1D5DB"})
+
+        def write(df, name):
+            df.to_excel(xw, sheet_name=name, index=False)
+            ws = xw.sheets[name]
+            n_rows, n_cols = df.shape
+            ws.set_default_row(21)
+            ws.set_row(0, 26)
+            for c, col in enumerate(df.columns):
+                ws.write(0, c, col, hdr)
+                sample = df[col].dropna().astype(str).head(2000)
+                w = max([len(str(col))] + [len(x) for x in sample]) if len(sample) else 10
+                ws.set_column(c, c, min(max(w + 3, 12), 48), center if c in (0, 7, 8) else left)
+            if n_rows:
+                ws.conditional_format(1, 0, n_rows, n_cols - 1,
+                                      {"type": "formula", "criteria": "=MOD(ROW(),2)=0", "format": zebra})
+                ws.conditional_format(1, 0, n_rows, n_cols - 1,
+                                      {"type": "formula", "criteria": "=TRUE", "format": grid})
+            ws.freeze_panes(1, 0)
+            ws.autofilter(0, 0, max(n_rows, 1), max(n_cols - 1, 0))
+
         used = {"Master_Roll", "Village_Summary", "Review"}
+        write(master, "Master_Roll")
+        write(summ, "Village_Summary")
         if village_sheets and not summ.empty:
+            vcol = master[OUT_COLS[3]].astype(str).str.strip()
+            blank = master[OUT_COLS[3]].isna() | (vcol == "")
+            groups = {v: d for v, d in master[~blank].groupby(OUT_COLS[3], sort=False)}
             for v in summ["Village / Hamlet"].unique():
-                if v == "(Unmatched)":
-                    d = master[master[OUT_COLS[3]].isna() | (master[OUT_COLS[3]].astype(str).str.strip() == "")]
-                else:
-                    d = master[master[OUT_COLS[3]] == v]
+                d = master[blank] if v == "(Unmatched)" else groups.get(v, master.iloc[0:0])
                 name = re.sub(r"[\[\]:*?/\\]", "", str(v))[:31] or "Village"
                 while name in used:
                     name = name[:28] + "_" + str(len(used))
                 used.add(name)
-                d.to_excel(xw, sheet_name=name, index=False)
-        review.to_excel(xw, sheet_name="Review", index=False)
-
-        head_fill = PatternFill("solid", fgColor="1F4E78")
-        zebra_fill = PatternFill("solid", fgColor="F4F7FA")
-        head_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-        body_font = Font(name="Calibri", size=11, bold=False, color="111827")
-        thin_border = Border(
-            left=Side(style="thin", color="D1D5DB"),
-            right=Side(style="thin", color="D1D5DB"),
-            top=Side(style="thin", color="D1D5DB"),
-            bottom=Side(style="thin", color="D1D5DB"),
-        )
-
-        for ws in xw.book.worksheets:
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = ws.dimensions
-            ws.row_dimensions[1].height = 26
-            for c in ws[1]:
-                c.font = head_font
-                c.fill = head_fill
-                c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-                c.border = thin_border
-            for r_idx in range(2, ws.max_row + 1):
-                ws.row_dimensions[r_idx].height = 21
-                for c in ws[r_idx]:
-                    c.font = body_font
-                    c.border = thin_border
-                    c.alignment = Alignment(
-                        horizontal="center" if c.column in (1, 8, 9) else "left",
-                        vertical="center",
-                    )
-                    if r_idx % 2 == 0:
-                        c.fill = zebra_fill
-            for i, col in enumerate(ws.columns, 1):
-                w = max((len(str(c.value)) for c in col if c.value is not None), default=10)
-                ws.column_dimensions[get_column_letter(i)].width = min(max(w + 3, 12), 48)
+                write(d, name)
+        write(review, "Review")
     return buf.getvalue()
+
+
+def to_excel(master, review, village_sheets=True):
+    """Cached: the workbook is rebuilt only when the data actually changes."""
+    key = hashlib.md5(
+        master.to_csv(index=False).encode() + review.to_csv(index=False).encode() + str(village_sheets).encode()
+    ).hexdigest()
+    store = st.session_state.setdefault("_xlsx_cache", {})
+    if key not in store:
+        if len(store) > 6:
+            store.clear()
+        store[key] = _to_excel_impl(master, review, village_sheets)
+    return store[key]
 
 
 # =====================================================================================
@@ -1181,8 +1282,9 @@ def main():
 
     with st.sidebar:
         st.header("Extraction & Purification Settings")
-        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300)
-        workers = st.slider("Parallel workers", 1, max(1, os.cpu_count() or 1), max(1, (os.cpu_count() or 2) - 1))
+        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300, help="300 = best accuracy. 250 is ~25% faster with a small accuracy drop.")
+        cores = os.cpu_count() or 1
+        workers = st.slider("Parallel workers", 1, max(2, cores * 2), max(2, cores), help="OCR waits on sub-processes, so workers = CPU cores (or a little more) is fastest.")
         cutoff = st.slider(
             "Village match strictness", 0.70, 0.95, 0.82, 0.01,
             help="Lower = more aggressive spelling correction"
@@ -1210,12 +1312,18 @@ def main():
 
     cfg = {}
     temp_paths = {}
+    digests = {}
+    os.makedirs(CACHE_ROOT, exist_ok=True)
     for u in ups:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
-            f.write(u.getbuffer())
-            tpath = f.name
+        data = u.getbuffer()
+        dig = hashlib.md5(data[: 4 << 20]).hexdigest() + f"_{u.size}"  # fast fingerprint (first 4 MB + size)
+        tpath = os.path.join(CACHE_ROOT, f"{dig}.pdf")
+        if not os.path.exists(tpath):
+            with open(tpath, "wb") as f:
+                f.write(data)
         temp_paths[u.name] = tpath
-        auto_mandal, auto_part = extract_mandal_and_part_from_page1(tpath, u.name)
+        digests[u.name] = dig
+        auto_mandal, auto_part = cached_page1(dig, tpath, u.name)
 
         c1, c2, c3 = st.columns([3, 3, 2])
         mandal = c1.text_input(f"Mandal (from Page 1) - {u.name}", auto_mandal, key=f"m_{u.name}")
@@ -1242,7 +1350,7 @@ def main():
             bar, status = st.progress(0.0), st.empty()
             raw, done = [], 0
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = [ex.submit(process_page, (path, p, dpi)) for p in pages]
+                futs = [ex.submit(process_page, (path, p, dpi, digests[u.name])) for p in pages]
                 for fu in as_completed(futs):
                     p, rows, err = fu.result()
                     raw += rows
@@ -1252,12 +1360,6 @@ def main():
                     bar.progress(done / max(1, len(pages)))
                     status.write(f"{u.name}: page {p} done ({done}/{len(pages)})")
             st.session_state["raw"][u.name] = raw
-
-    for tpath in temp_paths.values():
-        try:
-            os.unlink(tpath)
-        except Exception:
-            pass
 
     if st.session_state.get("raw"):
         masters, reviews, per_file = [], [], {}
