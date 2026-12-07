@@ -12,27 +12,37 @@ Pipeline:
   7. Export styled Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
      per-village tabs, and Review
 """
-import io
-import os
-os.environ.setdefault("OMP_THREAD_LIMIT", "1")
-
-import re
-import tempfile
-import difflib
-import zipfile
 import base64
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import difflib
+import io
+import os
+import re
+import tempfile
+import zipfile
+
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
 import cv2
 import numpy as np
 import pandas as pd
-import pytesseract
-from pytesseract import Output
 from pdf2image import convert_from_path, pdfinfo_from_path
 from PIL import Image
+import pytesseract
+from pytesseract import Output
 import streamlit as st
+
+# =====================================================================================
+# PAGE CONFIG (MUST BE CALLED ONCE BEFORE OTHER ST COMMANDS)
+# =====================================================================================
+st.set_page_config(
+    page_title="Graduate MLC Electoral Roll Console | Khammam",
+    page_icon="🚗",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
 # =====================================================================================
 # 0. CONSTANTS & CANONICAL VOCABULARIES
@@ -92,13 +102,13 @@ MANDAL_VARIANT_MAP = {
     "tirumalayaplem": "Tirumalayapalem",
 }
 
-DEFAULT_ALIASES = ""  # Optional shortcuts, one per line: wrong spelling = Right Village
+DEFAULT_ALIASES = ""
 
 NOT_A_VILLAGE = {
     "khammam", "telangana", "india", "village", "mandal", "mandalam", "post", "road",
     "street", "colony", "near", "main", "bazar", "bazaar", "temple", "school",
     "center", "centre", "dist", "district", "gp", "hno", "ward", "blocks",
-    "division", "revenue", "constituency", "graduates", "electoral", "roll"
+    "division", "revenue", "constituency", "graduates", "electoral", "roll",
 }
 
 SEED_OCCUPATIONS = [
@@ -185,8 +195,6 @@ NOT_NAME_START = re.compile(
 # PERSISTENT BACKGROUND & ANIMATED STYLING
 # =====================================================================================
 def get_background_css() -> str:
-    import base64 as _b64
-
     cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
     if not os.path.exists(cached_jpg):
         for candidate in [
@@ -206,15 +214,19 @@ def get_background_css() -> str:
                 break
 
     if os.path.exists(cached_jpg):
-        with open(cached_jpg, "rb") as f:
-            b64_bg = _b64.b64encode(f.read()).decode("utf-8")
-        return f"""
-            background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
-            background-size: cover !important;
-            background-position: center center !important;
-            background-repeat: no-repeat !important;
-            background-attachment: fixed !important;
-        """
+        try:
+            with open(cached_jpg, "rb") as f:
+                b64_bg = base64.b64encode(f.read()).decode("utf-8")
+            return f"""
+                background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
+                background-size: cover !important;
+                background-position: center center !important;
+                background-repeat: no-repeat !important;
+                background-attachment: fixed !important;
+            """
+        except Exception:
+            pass
+
     return """
         background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
     """
@@ -453,10 +465,7 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
 
 
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
-    """
-    Extracts Mandal name and Part No. from Page 1 of the PDF without mistaking a
-    school or polling center name (e.g. 'Zilla Parishad High School') for the Mandal.
-    """
+    """Extracts Mandal name and Part No. from Page 1 without mistaking school/center names for Mandal."""
     mandal, part = "", ""
     base = os.path.splitext(filename)[0]
     p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})$", base, re.IGNORECASE)
@@ -464,17 +473,15 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        pil_p1 = convert_from_path(pdf_path, dpi=220, first_page=1, last_page=1)[0]
+        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1)[0]
         txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config="--psm 6")
         flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
-        # 1. Match against Khammam District Mandals (longest / multi-word names first)
         for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
             if re.search(r"\b" + re.escape(m_canon.lower()) + r"\b", flat_lower):
                 mandal = m_canon
                 break
 
-        # 2. Match variant/OCR spellings
         if not mandal:
             compact_lower = re.sub(r"[^a-z]", "", flat_lower)
             for var_key, m_canon in sorted(MANDAL_VARIANT_MAP.items(), key=lambda kv: -len(kv[0])):
@@ -482,7 +489,6 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
                     mandal = m_canon
                     break
 
-        # 3. Fallback: parse text after 'Mandal(s) :' while rejecting school / polling center names
         if not mandal:
             m_line = re.search(
                 r"Mandal\s*\(?s?\)?\s*[:\-]?\s*([A-Za-z][A-Za-z\s\(\)\.\-]{1,40})",
@@ -1063,7 +1069,7 @@ def village_summary(master):
 
 
 def to_excel(master, review, village_sheets=True):
-    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
 
     buf = io.BytesIO()
@@ -1163,12 +1169,6 @@ def parse_aliases(txt):
 
 
 def main():
-    st.set_page_config(
-        page_title="Graduate MLC Electoral Roll Console | Khammam",
-        page_icon="🚗",
-        layout="wide",
-        initial_sidebar_state="collapsed",
-    )
     inject_theme()
 
     st.markdown("""
@@ -1231,7 +1231,11 @@ def main():
         st.session_state["errors"] = []
         for u in ups:
             path = temp_paths[u.name]
-            n = pdfinfo_from_path(path)["Pages"]
+            try:
+                n = int(pdfinfo_from_path(path).get("Pages", 1))
+            except Exception as e:
+                st.session_state["errors"].append((u.name, 1, repr(e)))
+                n = 1
             s_p = max(1, min(int(start_page_default), n))
             e_p = min(n, s_p + 4) if test_mode else n
             pages = list(range(s_p, e_p + 1))
