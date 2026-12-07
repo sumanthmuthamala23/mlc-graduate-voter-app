@@ -3,7 +3,7 @@ Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
 -----------------------------------------------------------------------
 Pipeline:
   1. Inspect Page 1 of each PDF to auto-detect Mandal & Part No. (with manual override)
-  2. Render PDF pages at configurable DPI
+  2. Render PDF pages at configurable DPI with on-disk page caching & memory guard
   3. Detect table grid lines with OpenCV -> isolate every cell cleanly
   4. Extract the English block of each cell (separating Telugu script below)
   5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
@@ -13,19 +13,20 @@ Pipeline:
      per-village tabs, and Review
 """
 import base64
-import gc
-import time
-import hashlib
-import pickle
-import threading
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 import difflib
+import gc
+import hashlib
 import io
 import os
+import pickle
 import re
+import shutil
 import tempfile
+import threading
+import time
 import zipfile
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
@@ -39,14 +40,14 @@ import pytesseract
 from pytesseract import Output
 import streamlit as st
 
-try:  # OPTIONAL fast OCR engine (persistent, no process start per call)
+try:
     import tesserocr
     HAVE_TESSEROCR = True
 except Exception:
     tesserocr = None
     HAVE_TESSEROCR = False
 
-OCR_VERSION = "v2"  # bump to invalidate the on-disk page cache after changing OCR logic
+OCR_VERSION = "v2"
 CACHE_ROOT = os.path.join(tempfile.gettempdir(), "mlc_ocr_cache")
 
 # =====================================================================================
@@ -61,7 +62,7 @@ st.set_page_config(
 
 
 # =====================================================================================
-# RESOURCE GUARD (prevents the "Oh no. Error running app" crash caused by running out of RAM)
+# RESOURCE GUARD
 # =====================================================================================
 def _read_int(path):
     try:
@@ -94,14 +95,12 @@ def mem_used_mb():
 
 
 def safe_workers():
-    """Each worker needs roughly 600-700 MB (page image + tesseract). Never exceed what the box can hold."""
     cores = os.cpu_count() or 1
     by_mem = max(1, int(mem_limit_mb() // 750))
     return max(1, min(cores, by_mem, 4))
 
 
 def wait_for_memory(max_wait=90):
-    """Pause new work while memory is above 80% so the server is never killed."""
     lim = mem_limit_mb()
     for _ in range(max_wait):
         used = mem_used_mb()
@@ -118,7 +117,6 @@ def cleanup_old_cache(days=3):
             p = os.path.join(CACHE_ROOT, name)
             if now - os.path.getmtime(p) > days * 86400:
                 if os.path.isdir(p):
-                    import shutil
                     shutil.rmtree(p, ignore_errors=True)
                 else:
                     os.unlink(p)
@@ -271,6 +269,9 @@ NOT_NAME_START = re.compile(
     r"^(near|opp|opposite|behind|beside|ward|no|door|house|plot|flat|main|old|new)\b",
     re.I,
 )
+
+_TLS = threading.local()
+TESS_FLAGS = "--oem 1 -c tessedit_do_invert=0"
 
 
 # =====================================================================================
@@ -546,13 +547,7 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
     return out
 
 
-@st.cache_data(show_spinner=False)
-def cached_page1(digest: str, pdf_path: str, filename: str):
-    return extract_mandal_and_part_from_page1(pdf_path, filename)
-
-
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
-    """Extracts Mandal name and Part No. from Page 1 without mistaking school/center names for Mandal."""
     mandal, part = "", ""
     base = os.path.splitext(filename)[0]
     p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})$", base, re.IGNORECASE)
@@ -607,6 +602,11 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
     return mandal, part
 
 
+@st.cache_data(show_spinner=False)
+def cached_page1(digest: str, pdf_path: str, filename: str):
+    return extract_mandal_and_part_from_page1(pdf_path, filename)
+
+
 # =====================================================================================
 # 2. OCR (PER-CELL, ZERO LEFT-BORDER CLIPPING, ENGLISH BLOCK ONLY)
 # =====================================================================================
@@ -652,12 +652,7 @@ def _bands(cell, min_h=12, gap=7):
     return out
 
 
-_TLS = threading.local()
-TESS_FLAGS = "--oem 1 -c tessedit_do_invert=0"
-
-
 def _tess_api():
-    """One persistent tesserocr engine per thread (model loaded once, not per call)."""
     api = getattr(_TLS, "api", None)
     if api is None:
         api = tesserocr.PyTessBaseAPI(lang="eng", oem=tesserocr.OEM.LSTM_ONLY)
@@ -667,7 +662,6 @@ def _tess_api():
 
 
 def _ocr_words(strip, psm, whitelist=None):
-    """Return [(word, confidence)] using the fastest engine available."""
     global HAVE_TESSEROCR
     if HAVE_TESSEROCR:
         try:
@@ -688,11 +682,11 @@ def _ocr_words(strip, psm, whitelist=None):
                         break
             return out
         except Exception:
-            HAVE_TESSEROCR = False  # engine unusable here -> stay on pytesseract from now on
+            HAVE_TESSEROCR = False
     cfg = f"--psm {psm} {TESS_FLAGS}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
     try:
         d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT, timeout=45)
-    except RuntimeError:  # tesseract hung on this tiny strip -> skip it instead of losing the whole page
+    except RuntimeError:
         return []
     return [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
 
@@ -700,7 +694,10 @@ def _ocr_words(strip, psm, whitelist=None):
 def _ocr_strip(strip, whitelist=None, min_conf=10):
     if strip is None or strip.size == 0:
         return None
-    strip = cv2.copyMakeBorder(strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255 if strip.ndim == 2 else (255, 255, 255))
+    strip = cv2.copyMakeBorder(
+        strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT,
+        value=255 if strip.ndim == 2 else (255, 255, 255),
+    )
     psm = 6 if strip.shape[0] > 90 else 7
     words = _ocr_words(strip, psm, whitelist)
     if not words or sum(c for _, c in words) / len(words) < min_conf:
@@ -728,7 +725,7 @@ def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=35, cache=
     for a, b in bands:
         key = (a, b, whitelist, min_conf)
         if cache is not None and key in cache:
-            t = cache[key]  # same band already read (e.g. relation head vs tail)
+            t = cache[key]
         else:
             t = _ocr_strip(cell[max(0, a - 4):min(cell.shape[0], b + 5), :], whitelist, min_conf)
             if cache is not None:
@@ -797,20 +794,12 @@ def read_page(img):
     return rows
 
 
-def file_digest(path):
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def process_page(args):
     pdf_path, page_no, dpi, digest = args
     cdir = os.path.join(CACHE_ROOT, f"{digest}_{dpi}_{OCR_VERSION}")
     cfile = os.path.join(cdir, f"{page_no}.pkl")
     try:
-        if os.path.exists(cfile):  # resume: page already read earlier
+        if os.path.exists(cfile):
             with open(cfile, "rb") as f:
                 return page_no, pickle.load(f), None
     except Exception:
@@ -1198,9 +1187,10 @@ def _build_dataframe_impl(
 
 
 def build_dataframe(raw_rows, villages, cutoff=0.82, auto_discover=True, clean_text=True, mandal="", part="", aliases=None):
-    """Cached wrapper: re-clicking widgets no longer re-runs the heavy fuzzy matching."""
-    key = hashlib.md5(pickle.dumps((raw_rows, list(villages), cutoff, auto_discover, clean_text, mandal, part,
-                                    sorted((aliases or {}).items())))).hexdigest()
+    key = hashlib.md5(pickle.dumps((
+        raw_rows, list(villages), cutoff, auto_discover, clean_text, mandal, part,
+        sorted((aliases or {}).items()),
+    ))).hexdigest()
     store = st.session_state.setdefault("_df_cache", {})
     if key not in store:
         store[key] = _build_dataframe_impl(raw_rows, villages, cutoff, auto_discover, clean_text, mandal, part, aliases)
@@ -1239,14 +1229,15 @@ def village_summary(master):
 
 
 def _to_excel_impl(master, review, village_sheets=True):
-    """xlsxwriter version: styles whole columns / ranges instead of every cell (5-10x faster)."""
     buf = io.BytesIO()
     summ = village_summary(master)
     with pd.ExcelWriter(buf, engine="xlsxwriter") as xw:
         wb = xw.book
-        hdr = wb.add_format({"bold": True, "font_color": "#FFFFFF", "bg_color": "#1F4E78", "align": "center",
-                             "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB",
-                             "font_name": "Calibri", "font_size": 11})
+        hdr = wb.add_format({
+            "bold": True, "font_color": "#FFFFFF", "bg_color": "#1F4E78",
+            "align": "center", "valign": "vcenter", "text_wrap": True,
+            "border": 1, "border_color": "#D1D5DB", "font_name": "Calibri", "font_size": 11,
+        })
         left = wb.add_format({"align": "left", "valign": "vcenter", "font_name": "Calibri", "font_size": 11})
         center = wb.add_format({"align": "center", "valign": "vcenter", "font_name": "Calibri", "font_size": 11})
         zebra = wb.add_format({"bg_color": "#F4F7FA", "border": 1, "border_color": "#D1D5DB"})
@@ -1264,10 +1255,14 @@ def _to_excel_impl(master, review, village_sheets=True):
                 w = max([len(str(col))] + [len(x) for x in sample]) if len(sample) else 10
                 ws.set_column(c, c, min(max(w + 3, 12), 48), center if c in (0, 7, 8) else left)
             if n_rows:
-                ws.conditional_format(1, 0, n_rows, n_cols - 1,
-                                      {"type": "formula", "criteria": "=MOD(ROW(),2)=0", "format": zebra})
-                ws.conditional_format(1, 0, n_rows, n_cols - 1,
-                                      {"type": "formula", "criteria": "=TRUE", "format": grid})
+                ws.conditional_format(
+                    1, 0, n_rows, n_cols - 1,
+                    {"type": "formula", "criteria": "=MOD(ROW(),2)=0", "format": zebra},
+                )
+                ws.conditional_format(
+                    1, 0, n_rows, n_cols - 1,
+                    {"type": "formula", "criteria": "=TRUE", "format": grid},
+                )
             ws.freeze_panes(1, 0)
             ws.autofilter(0, 0, max(n_rows, 1), max(n_cols - 1, 0))
 
@@ -1290,7 +1285,6 @@ def _to_excel_impl(master, review, village_sheets=True):
 
 
 def to_excel(master, review, village_sheets=True):
-    """Cached: the workbook is rebuilt only when the data actually changes."""
     key = hashlib.md5(
         master.to_csv(index=False).encode() + review.to_csv(index=False).encode() + str(village_sheets).encode()
     ).hexdigest()
@@ -1355,15 +1349,17 @@ def main():
 
     with st.sidebar:
         st.header("Extraction & Purification Settings")
-        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300, help="300 = best accuracy. 250 is ~25% faster with a small accuracy drop.")
+        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300, help="300 = best accuracy. 250 is ~25% faster.")
         cores = os.cpu_count() or 1
-        workers = st.slider("Parallel workers", 1, max(2, min(cores, 8)), safe_workers(),
-                            help="Auto-set to what this machine's memory can hold. More workers = faster ONLY if RAM allows.")
+        workers = st.slider(
+            "Parallel workers", 1, max(2, min(cores, 8)), safe_workers(),
+            help="Auto-set to what this machine's memory can hold.",
+        )
         _lim, _used = mem_limit_mb(), mem_used_mb()
         st.caption(f"Memory: {(_used or 0):,.0f} / {_lim:,.0f} MB" if _used else f"Memory limit: {_lim:,.0f} MB")
         cutoff = st.slider(
             "Village match strictness", 0.70, 0.95, 0.82, 0.01,
-            help="Lower = more aggressive spelling correction"
+            help="Lower = more aggressive spelling correction",
         )
         auto = st.checkbox("Auto-discover villages from the PDF itself", True)
         clean_text = st.checkbox("Standardize Qualification & Occupation spellings", True)
@@ -1393,7 +1389,7 @@ def main():
     cleanup_old_cache()
     for u in ups:
         data = u.getbuffer()
-        dig = hashlib.md5(data[: 4 << 20]).hexdigest() + f"_{u.size}"  # fast fingerprint (first 4 MB + size)
+        dig = hashlib.md5(data[: 4 << 20]).hexdigest() + f"_{u.size}"
         tpath = os.path.join(CACHE_ROOT, f"{dig}.pdf")
         if not os.path.exists(tpath):
             with open(tpath, "wb") as f:
@@ -1444,7 +1440,7 @@ def main():
                         futs.discard(fu)
                         try:
                             p, rows, err = fu.result()
-                        except Exception as e:  # a single bad page must never stop the whole job
+                        except Exception as e:
                             p, rows, err = 0, [], repr(e)
                         raw += rows
                         if err:
@@ -1491,9 +1487,9 @@ def main():
         m5.metric("Rows to review", len(review))
 
         t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
-        t1.dataframe(master, width="stretch")
-        t2.dataframe(village_summary(master), width="stretch")
-        t3.dataframe(review, width="stretch")
+        t1.dataframe(master, use_container_width=True)
+        t2.dataframe(village_summary(master), use_container_width=True)
+        t3.dataframe(review, use_container_width=True)
 
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ts = datetime.now().strftime("%Y%m%d_%H%M")
@@ -1501,7 +1497,7 @@ def main():
             fname, (m, r) = next(iter(per_file.items()))
             mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
             out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
-            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, width="stretch")
+            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, use_container_width=True)
         else:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1514,7 +1510,9 @@ def main():
                 buf.getvalue(),
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
-                width="stretch",
+                use_container_width=True,
             )
+
+
 if __name__ == "__main__":
     main()
