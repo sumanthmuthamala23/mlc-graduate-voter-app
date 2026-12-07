@@ -13,11 +13,13 @@ Pipeline:
      per-village tabs, and Review
 """
 import base64
+import gc
+import time
 import hashlib
 import pickle
 import threading
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 import difflib
 import io
@@ -56,6 +58,73 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+
+# =====================================================================================
+# RESOURCE GUARD (prevents the "Oh no. Error running app" crash caused by running out of RAM)
+# =====================================================================================
+def _read_int(path):
+    try:
+        v = open(path).read().strip()
+        return None if v == "max" else int(v)
+    except Exception:
+        return None
+
+
+def mem_limit_mb():
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        v = _read_int(p)
+        if v and v < (1 << 50):
+            return v / 1048576
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / 1024
+    except Exception:
+        pass
+    return 2048.0
+
+
+def mem_used_mb():
+    for p in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        v = _read_int(p)
+        if v:
+            return v / 1048576
+    return None
+
+
+def safe_workers():
+    """Each worker needs roughly 600-700 MB (page image + tesseract). Never exceed what the box can hold."""
+    cores = os.cpu_count() or 1
+    by_mem = max(1, int(mem_limit_mb() // 750))
+    return max(1, min(cores, by_mem, 4))
+
+
+def wait_for_memory(max_wait=90):
+    """Pause new work while memory is above 80% so the server is never killed."""
+    lim = mem_limit_mb()
+    for _ in range(max_wait):
+        used = mem_used_mb()
+        if used is None or used < 0.80 * lim:
+            return
+        gc.collect()
+        time.sleep(1)
+
+
+def cleanup_old_cache(days=3):
+    try:
+        now = time.time()
+        for name in os.listdir(CACHE_ROOT):
+            p = os.path.join(CACHE_ROOT, name)
+            if now - os.path.getmtime(p) > days * 86400:
+                if os.path.isdir(p):
+                    import shutil
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.unlink(p)
+    except Exception:
+        pass
+
 
 # =====================================================================================
 # 0. CONSTANTS & CANONICAL VOCABULARIES
@@ -621,7 +690,10 @@ def _ocr_words(strip, psm, whitelist=None):
         except Exception:
             HAVE_TESSEROCR = False  # engine unusable here -> stay on pytesseract from now on
     cfg = f"--psm {psm} {TESS_FLAGS}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
-    d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT)
+    try:
+        d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT, timeout=45)
+    except RuntimeError:  # tesseract hung on this tiny strip -> skip it instead of losing the whole page
+        return []
     return [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
 
 
@@ -747,6 +819,7 @@ def process_page(args):
         pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no, last_page=page_no, grayscale=True)[0]
         img = np.array(pil.convert("L"))
         rows = read_page(img)
+        del pil, img
         for r in rows:
             r["page"] = page_no
         try:
@@ -1284,7 +1357,10 @@ def main():
         st.header("Extraction & Purification Settings")
         dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300, help="300 = best accuracy. 250 is ~25% faster with a small accuracy drop.")
         cores = os.cpu_count() or 1
-        workers = st.slider("Parallel workers", 1, max(2, cores * 2), max(2, cores), help="OCR waits on sub-processes, so workers = CPU cores (or a little more) is fastest.")
+        workers = st.slider("Parallel workers", 1, max(2, min(cores, 8)), safe_workers(),
+                            help="Auto-set to what this machine's memory can hold. More workers = faster ONLY if RAM allows.")
+        _lim, _used = mem_limit_mb(), mem_used_mb()
+        st.caption(f"Memory: {(_used or 0):,.0f} / {_lim:,.0f} MB" if _used else f"Memory limit: {_lim:,.0f} MB")
         cutoff = st.slider(
             "Village match strictness", 0.70, 0.95, 0.82, 0.01,
             help="Lower = more aggressive spelling correction"
@@ -1314,6 +1390,7 @@ def main():
     temp_paths = {}
     digests = {}
     os.makedirs(CACHE_ROOT, exist_ok=True)
+    cleanup_old_cache()
     for u in ups:
         data = u.getbuffer()
         dig = hashlib.md5(data[: 4 << 20]).hexdigest() + f"_{u.size}"  # fast fingerprint (first 4 MB + size)
@@ -1350,15 +1427,33 @@ def main():
             bar, status = st.progress(0.0), st.empty()
             raw, done = [], 0
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = [ex.submit(process_page, (path, p, dpi, digests[u.name])) for p in pages]
-                for fu in as_completed(futs):
-                    p, rows, err = fu.result()
-                    raw += rows
-                    if err:
-                        st.session_state["errors"].append((u.name, p, err))
-                    done += 1
-                    bar.progress(done / max(1, len(pages)))
-                    status.write(f"{u.name}: page {p} done ({done}/{len(pages)})")
+                futs, it = set(), iter(pages)
+
+                def top_up(_path=path, _dig=digests[u.name]):
+                    while len(futs) < workers + 1:
+                        p_next = next(it, None)
+                        if p_next is None:
+                            break
+                        wait_for_memory()
+                        futs.add(ex.submit(process_page, (_path, p_next, dpi, _dig)))
+
+                top_up()
+                while futs:
+                    finished, _ = wait(futs, return_when=FIRST_COMPLETED)
+                    for fu in finished:
+                        futs.discard(fu)
+                        try:
+                            p, rows, err = fu.result()
+                        except Exception as e:  # a single bad page must never stop the whole job
+                            p, rows, err = 0, [], repr(e)
+                        raw += rows
+                        if err:
+                            st.session_state["errors"].append((u.name, p, err))
+                        done += 1
+                        bar.progress(min(1.0, done / max(1, len(pages))))
+                        status.write(f"{u.name}: page {p} done ({done}/{len(pages)})")
+                    top_up()
+            gc.collect()
             st.session_state["raw"][u.name] = raw
 
     if st.session_state.get("raw"):
@@ -1396,9 +1491,9 @@ def main():
         m5.metric("Rows to review", len(review))
 
         t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
-        t1.dataframe(master, use_container_width=True)
-        t2.dataframe(village_summary(master), use_container_width=True)
-        t3.dataframe(review, use_container_width=True)
+        t1.dataframe(master, width="stretch")
+        t2.dataframe(village_summary(master), width="stretch")
+        t3.dataframe(review, width="stretch")
 
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ts = datetime.now().strftime("%Y%m%d_%H%M")
@@ -1406,7 +1501,7 @@ def main():
             fname, (m, r) = next(iter(per_file.items()))
             mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
             out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
-            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, use_container_width=True)
+            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, width="stretch")
         else:
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1419,7 +1514,7 @@ def main():
                 buf.getvalue(),
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
-                use_container_width=True,
+                width="stretch",
             )
 if __name__ == "__main__":
     main()
