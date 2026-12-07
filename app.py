@@ -1,16 +1,13 @@
 """
 Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
 -----------------------------------------------------------------------
-Pipeline:
-  1. Inspect Page 1 of each PDF to auto-detect Mandal & Part No. (with manual override)
-  2. Render PDF pages at configurable DPI with on-disk page caching & memory guard
-  3. Detect table grid lines with OpenCV -> isolate every cell cleanly
-  4. Extract the English block of each cell (separating Telugu script below)
-  5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
+Throttle-safe, resumable, and mobilization-ready pipeline:
+  1. Auto-detects Mandal & Part No. from Page 1 (excluding school/center names)
+  2. Renders & OCRs pages in small, throttle-safe batches with disk caching
+  3. Purifies all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
      Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
-  6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
-  7. Export styled Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
-     per-village tabs, and Review
+  4. Normalizes Village / Hamlet via master list + phonetic keys + fuzzy/prefix match
+  5. Provides live mobilization filters + multi-sheet Excel (.xlsx) & Compressed (.zip) export
 """
 import base64
 from collections import Counter, defaultdict
@@ -47,7 +44,7 @@ except Exception:
     tesserocr = None
     HAVE_TESSEROCR = False
 
-OCR_VERSION = "v2"
+OCR_VERSION = "v3"
 CACHE_ROOT = os.path.join(tempfile.gettempdir(), "mlc_ocr_cache")
 
 # =====================================================================================
@@ -62,7 +59,7 @@ st.set_page_config(
 
 
 # =====================================================================================
-# RESOURCE GUARD
+# RESOURCE & THROTTLE GUARD
 # =====================================================================================
 def _read_int(path):
     try:
@@ -95,24 +92,27 @@ def mem_used_mb():
 
 
 def safe_workers():
+    """Keeps worker count conservative (max 2) so shared CPU instances avoid throttling."""
     cores = os.cpu_count() or 1
-    by_mem = max(1, int(mem_limit_mb() // 750))
-    return max(1, min(cores, by_mem, 4))
+    by_mem = max(1, int(mem_limit_mb() // 900))
+    return max(1, min(cores, by_mem, 2))
 
 
-def wait_for_memory(max_wait=90):
+def wait_for_memory(max_wait=60):
     lim = mem_limit_mb()
     for _ in range(max_wait):
         used = mem_used_mb()
-        if used is None or used < 0.80 * lim:
+        if used is None or used < 0.75 * lim:
             return
         gc.collect()
-        time.sleep(1)
+        time.sleep(0.8)
 
 
-def cleanup_old_cache(days=3):
+def cleanup_old_cache(days=2):
     try:
         now = time.time()
+        if not os.path.isdir(CACHE_ROOT):
+            return
         for name in os.listdir(CACHE_ROOT):
             p = os.path.join(CACHE_ROOT, name)
             if now - os.path.getmtime(p) > days * 86400:
@@ -555,8 +555,9 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1, grayscale=True)[0]
+        pil_p1 = convert_from_path(pdf_path, dpi=180, first_page=1, last_page=1, grayscale=True)[0]
         txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config=f"--psm 6 {TESS_FLAGS}")
+        del pil_p1
         flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
         for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
@@ -685,7 +686,7 @@ def _ocr_words(strip, psm, whitelist=None):
             HAVE_TESSEROCR = False
     cfg = f"--psm {psm} {TESS_FLAGS}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
     try:
-        d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT, timeout=45)
+        d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT, timeout=40)
     except RuntimeError:
         return []
     return [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
@@ -1192,6 +1193,8 @@ def build_dataframe(raw_rows, villages, cutoff=0.82, auto_discover=True, clean_t
         sorted((aliases or {}).items()),
     ))).hexdigest()
     store = st.session_state.setdefault("_df_cache", {})
+    if len(store) > 8:
+        store.clear()
     if key not in store:
         store[key] = _build_dataframe_impl(raw_rows, villages, cutoff, auto_discover, clean_text, mandal, part, aliases)
     return store[key]
@@ -1290,10 +1293,17 @@ def to_excel(master, review, village_sheets=True):
     ).hexdigest()
     store = st.session_state.setdefault("_xlsx_cache", {})
     if key not in store:
-        if len(store) > 6:
+        if len(store) > 3:
             store.clear()
         store[key] = _to_excel_impl(master, review, village_sheets)
     return store[key]
+
+
+def to_zip(excel_bytes: bytes, excel_filename: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        zf.writestr(excel_filename, excel_bytes)
+    return buf.getvalue()
 
 
 # =====================================================================================
@@ -1343,18 +1353,17 @@ def main():
     <div class="header-banner">
         <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
         <h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>
-        <p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), and exports clean multi-sheet Excel / ZIP.</p>
+        <p>Throttle-safe extraction with Page-1 Mandal &amp; Part detection, Male/Female &amp; Qualification purification, village/hamlet filters, and multi-sheet Excel / ZIP export.</p>
     </div>
     """, unsafe_allow_html=True)
 
     with st.sidebar:
-        st.header("Extraction & Purification Settings")
-        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300, help="300 = best accuracy. 250 is ~25% faster.")
+        st.header("Throttle-Safe Settings")
+        dpi = st.select_slider("OCR resolution (DPI)", [180, 220, 250, 300], 220,
+                             help="220 DPI balances speed and clarity while keeping CPU/RAM low.")
         cores = os.cpu_count() or 1
-        workers = st.slider(
-            "Parallel workers", 1, max(2, min(cores, 8)), safe_workers(),
-            help="Auto-set to what this machine's memory can hold.",
-        )
+        workers = st.slider("Parallel workers", 1, max(2, min(cores, 4)), safe_workers(),
+                            help="Capped at 2 by default to prevent CPU throttling on shared hosting.")
         _lim, _used = mem_limit_mb(), mem_used_mb()
         st.caption(f"Memory: {(_used or 0):,.0f} / {_lim:,.0f} MB" if _used else f"Memory limit: {_lim:,.0f} MB")
         cutoff = st.slider(
@@ -1379,7 +1388,7 @@ def main():
         accept_multiple_files=True,
     )
     if not ups:
-        st.info("Upload one or more PDFs above. Mandal name and Part No. are automatically read from Page 1 of each PDF and can be adjusted below.")
+        st.info("Upload one or more PDFs above. Process 1–2 parts at a time for fastest, throttle-free results.")
         return
 
     cfg = {}
@@ -1426,7 +1435,7 @@ def main():
                 futs, it = set(), iter(pages)
 
                 def top_up(_path=path, _dig=digests[u.name]):
-                    while len(futs) < workers + 1:
+                    while len(futs) < workers:
                         p_next = next(it, None)
                         if p_next is None:
                             break
@@ -1448,6 +1457,7 @@ def main():
                         done += 1
                         bar.progress(min(1.0, done / max(1, len(pages))))
                         status.write(f"{u.name}: page {p} done ({done}/{len(pages)})")
+                    time.sleep(0.12)
                     top_up()
             gc.collect()
             st.session_state["raw"][u.name] = raw
@@ -1486,33 +1496,67 @@ def main():
         m4.metric("Villages", master.groupby(["Mandal", "Village / Hamlet"], dropna=False).ngroups if not master.empty else 0)
         m5.metric("Rows to review", len(review))
 
-        t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
-        t1.dataframe(master, use_container_width=True)
-        t2.dataframe(village_summary(master), use_container_width=True)
+        # Live mobilization filters
+        st.markdown("### 🎯 Village / Hamlet & Mobilization Filters")
+        fc1, fc2, fc3 = st.columns([1.4, 1.0, 1.4])
+        v_series = master[OUT_COLS[3]].fillna("(Unmatched)") if not master.empty else pd.Series(dtype=str)
+        v_opts = ["All Villages / Hamlets"] + [
+            f"{v} ({cnt})" for v, cnt in v_series.value_counts().items()
+        ]
+        sel_v_label = fc1.selectbox("🏘️ Village / Hamlet / Thanda", v_opts)
+        sel_gender = fc2.selectbox("👤 Gender", ["All", "Male", "Female", "Third Gender"])
+        q_text = fc3.text_input("🔍 Search Name, Occupation, or EPIC", placeholder="e.g. Bhukya, Teacher, TAC...")
+
+        view_master = master.copy()
+        sel_v_clean = "All"
+        if not view_master.empty:
+            if sel_v_label != "All Villages / Hamlets":
+                sel_v_clean = sel_v_label.rsplit(" (", 1)[0]
+                view_master = view_master[view_master[OUT_COLS[3]].fillna("(Unmatched)") == sel_v_clean]
+            if sel_gender != "All":
+                view_master = view_master[view_master[OUT_COLS[8]] == sel_gender]
+            if q_text.strip():
+                needle = q_text.strip().lower()
+                mask = view_master.apply(lambda row: row.astype(str).str.lower().str.contains(needle, regex=False).any(), axis=1)
+                view_master = view_master[mask]
+
+        t1, t2, t3 = st.tabs([f"Master Roll ({len(view_master):,})", "Village Summary", f"Review ({len(review):,})"])
+        t1.dataframe(view_master, use_container_width=True)
+        t2.dataframe(village_summary(view_master if sel_v_clean != "All" else master), use_container_width=True)
         t3.dataframe(review, use_container_width=True)
 
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ts = datetime.now().strftime("%Y%m%d_%H%M")
+        v_tag = f"_{re.sub(r'[^A-Za-z0-9]+', '_', sel_v_clean).strip('_')}" if sel_v_clean != "All" else ""
+
         if len(per_file) == 1:
-            fname, (m, r) = next(iter(per_file.items()))
+            fname, _ = next(iter(per_file.items()))
             mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
-            out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
-            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, use_container_width=True)
+            out_name = f"{mand_tag or os.path.splitext(fname)[0]}{v_tag}_Purified_{ts}.xlsx"
+            xlsx_bytes = to_excel(view_master, review)
+            d1, d2 = st.columns(2)
+            d1.download_button("📗 Download Excel (.xlsx)", xlsx_bytes, out_name, mime=mime, use_container_width=True)
+            d2.download_button(
+                "🗜️ Download Compressed ZIP (.zip)",
+                to_zip(xlsx_bytes, out_name),
+                out_name.replace(".xlsx", ".zip"),
+                mime="application/zip",
+                use_container_width=True,
+            )
         else:
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-                z.writestr(f"District_Combined_{ts}.xlsx", to_excel(master, review, village_sheets=False))
+            xlsx_bytes = to_excel(view_master, review, village_sheets=(sel_v_clean != "All"))
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(f"District_Combined{v_tag}_{ts}.xlsx", xlsx_bytes)
                 for fname, (m, r) in per_file.items():
                     mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
                     z.writestr(f"{mand_tag or os.path.splitext(fname)[0]}_Purified.xlsx", to_excel(m, r))
             st.download_button(
                 "🗜️ Download ZIP (district workbook + one Excel per PDF)",
-                buf.getvalue(),
+                zip_buf.getvalue(),
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
                 use_container_width=True,
             )
-
-
 if __name__ == "__main__":
     main()
