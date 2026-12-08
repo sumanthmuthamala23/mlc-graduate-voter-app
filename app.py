@@ -276,202 +276,69 @@ NOT_NAME_START = re.compile(
 
 
 # =====================================================================================
-# PERSISTENT BACKGROUND & ANIMATED STYLING
+# LIGHTWEIGHT THEME: background image only - no animations, glow, blur or gradients
 # =====================================================================================
-def get_background_css() -> str:
-    cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
+@st.cache_resource(show_spinner=False)
+def get_theme_html() -> str:
+    """Built once per server process (was rebuilt and re-sent on every click)."""
+    cached_jpg = os.path.join(tempfile.gettempdir(), "mlc_console_bg_light.jpg")
     if not os.path.exists(cached_jpg):
-        for candidate in [
-            "MLC Graduates console background.png",
-            "MLC Graduates console background.jpg",
-            "1984448.png",
-            "background.png",
-        ]:
+        for candidate in ["MLC Graduates console background.png", "MLC Graduates console background.jpg",
+                          "1984448.png", "background.png"]:
             if os.path.exists(candidate):
                 try:
                     with Image.open(candidate) as im:
                         rgb = im.convert("RGB")
-                        rgb.thumbnail((1440, 810), Image.Resampling.LANCZOS)
-                        rgb.save(cached_jpg, format="JPEG", quality=78, optimize=True)
+                        rgb.thumbnail((1280, 720), Image.Resampling.LANCZOS)
+                        rgb.save(cached_jpg, format="JPEG", quality=70, optimize=True)
                 except Exception:
                     pass
                 break
-
+    bg = "background: #FCE4EC !important;"
     if os.path.exists(cached_jpg):
         try:
             with open(cached_jpg, "rb") as f:
-                b64_bg = base64.b64encode(f.read()).decode("utf-8")
-            return f"""
-                background-image: url("data:image/jpeg;base64,{b64_bg}") !important;
-                background-size: cover !important;
-                background-position: center center !important;
-                background-repeat: no-repeat !important;
-                background-attachment: fixed !important;
-            """
+                b64 = base64.b64encode(f.read()).decode("utf-8")
+            bg = ('background: #FCE4EC url("data:image/jpeg;base64,%s") center / cover no-repeat fixed !important;' % b64)
         except Exception:
             pass
-
-    return """
-        background: linear-gradient(135deg, #FFF0F6 0%, #FCE4EC 50%, #F8BBD0 100%) !important;
-    """
+    css = """
+    <style>
+        .stApp { %s }
+        [data-testid="stAppViewContainer"], [data-testid="stMain"], section.main,
+        header[data-testid="stHeader"] { background: transparent !important; }
+        [data-testid="stMainBlockContainer"], .main .block-container {
+            max-width: 980px !important; padding-top: 2rem !important; padding-bottom: 4.5rem !important;
+        }
+        *, *::before, *::after { animation: none !important; transition: none !important; }
+        .header-banner { background: rgba(255,255,255,0.94); border: 2px solid #F59E0B;
+            border-left: 8px solid #E61A8D; border-radius: 14px; padding: 16px 22px; margin-bottom: 14px; }
+        .header-badge { display: inline-block; background: #C2185B; color: #fff; font-size: 11.5px;
+            font-weight: 800; padding: 3px 12px; border-radius: 16px; margin-bottom: 8px; text-transform: uppercase; }
+        .header-banner h2 { margin: 0; color: #880E4F !important; font-weight: 900; font-size: 22px; }
+        .header-banner p { margin: 6px 0 0 0; color: #1E293B !important; font-size: 13.5px; font-weight: 600; }
+        [data-testid="stFileUploader"], [data-testid="stExpander"] { background: rgba(255,255,255,0.94) !important;
+            border: 2px dashed #E61A8D !important; border-radius: 12px !important; padding: 10px 14px !important; margin-bottom: 12px !important; }
+        div[data-testid="stMetric"] { background: rgba(255,255,255,0.94) !important; border: 1px solid #F59E0B !important;
+            border-left: 5px solid #E61A8D !important; border-radius: 10px; padding: 12px 14px; }
+        div[data-testid="stMetricLabel"] p { color: #475569 !important; font-weight: 800 !important; }
+        div[data-testid="stMetricValue"] { color: #C2185B !important; font-weight: 900 !important; }
+        [data-testid="stDataFrame"], [data-testid="stDataEditor"] { background: rgba(255,255,255,0.96) !important;
+            border-radius: 10px !important; border: 1px solid #F48FB1 !important; padding: 4px !important; }
+        div.stButton > button, div.stDownloadButton > button { background: #C2185B !important; color: #fff !important;
+            font-weight: 800 !important; border-radius: 10px !important; border: 1px solid #FDE047 !important; padding: 10px 20px !important; }
+        .persistent-credit-bar { position: fixed; bottom: 10px; left: 50%%; transform: translateX(-50%%); z-index: 9999;
+            background: #880E4F; color: #fff !important; padding: 7px 22px; border-radius: 24px; border: 1px solid #FDE047;
+            font-size: 13.5px; font-weight: 800; white-space: nowrap; }
+        .persistent-credit-bar span { color: #FDE047 !important; font-weight: 900; text-transform: uppercase; }
+    </style>
+    <div class="persistent-credit-bar">Designed and Developed by - <span>SUMANTH MUTHAMALA</span></div>
+    """ % bg
+    return css
 
 
 def inject_theme():
-    bg_css = get_background_css()
-    st.markdown(f"""
-    <style>
-        .stApp {{
-            {bg_css}
-            filter: brightness(1.03) saturate(1.06);
-        }}
-        [data-testid="stAppViewContainer"],
-        [data-testid="stMain"],
-        section.main {{
-            background: transparent !important;
-        }}
-        [data-testid="stAppViewBlockContainer"],
-        .main,
-        div[data-stale="true"],
-        [data-stale="true"] {{
-            opacity: 1 !important;
-            filter: none !important;
-            transition: none !important;
-        }}
-        header[data-testid="stHeader"] {{
-            background: transparent !important;
-        }}
-        .main .block-container,
-        [data-testid="stMainBlockContainer"] {{
-            max-width: 980px !important;
-            padding-top: 2.0rem !important;
-            padding-bottom: 5.5rem !important;
-            position: relative !important;
-            z-index: 10 !important;
-        }}
-        @keyframes fadeSlideUp {{
-            0% {{ opacity: 0; transform: translateY(14px); }}
-            100% {{ opacity: 1; transform: translateY(0); }}
-        }}
-        @keyframes goldBorderGlow {{
-            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
-            50% {{ box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85); }}
-            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
-        }}
-        @keyframes shimmerSweep {{
-            0% {{ background-position: -200% center; }}
-            100% {{ background-position: 200% center; }}
-        }}
-        .header-banner {{
-            background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
-            backdrop-filter: blur(12px) !important;
-            -webkit-backdrop-filter: blur(12px) !important;
-            border: 2.5px solid #F59E0B !important;
-            border-left: 9px solid #E61A8D !important;
-            border-radius: 18px;
-            padding: 18px 24px;
-            margin-bottom: 16px;
-            animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;
-        }}
-        .header-badge {{
-            display: inline-block;
-            background: linear-gradient(90deg, #E61A8D, #AD1457, #E61A8D);
-            background-size: 200% auto;
-            color: #FFFFFF;
-            font-size: 11.5px;
-            font-weight: 800;
-            letter-spacing: 0.9px;
-            padding: 4px 14px;
-            border-radius: 20px;
-            border: 1.5px solid #FDE047;
-            margin-bottom: 8px;
-            text-transform: uppercase;
-            animation: shimmerSweep 2.8s linear infinite;
-        }}
-        .header-banner h2 {{
-            margin: 0;
-            color: #880E4F !important;
-            font-weight: 900;
-            font-size: 22px;
-        }}
-        .header-banner p {{
-            margin: 6px 0 0 0;
-            color: #1E293B !important;
-            font-size: 13.5px;
-            font-weight: 600;
-        }}
-        [data-testid="stFileUploader"], [data-testid="stExpander"] {{
-            background: rgba(255, 255, 255, 0.92) !important;
-            backdrop-filter: blur(10px) !important;
-            border: 2px dashed #E61A8D !important;
-            border-radius: 16px !important;
-            padding: 12px 16px !important;
-            box-shadow: 0 6px 22px rgba(230, 26, 141, 0.16) !important;
-            margin-bottom: 14px !important;
-        }}
-        div[data-testid="stMetric"] {{
-            background: rgba(255, 255, 255, 0.92) !important;
-            border: 1.5px solid #F59E0B !important;
-            border-left: 5px solid #E61A8D !important;
-            border-radius: 14px;
-            padding: 14px 16px;
-            box-shadow: 0 6px 18px rgba(230, 26, 141, 0.14);
-        }}
-        div[data-testid="stMetricLabel"] p {{
-            color: #475569 !important;
-            font-weight: 800 !important;
-        }}
-        div[data-testid="stMetricValue"] {{
-            color: #C2185B !important;
-            font-weight: 900 !important;
-        }}
-        [data-testid="stDataFrame"], [data-testid="stDataEditor"] {{
-            background: rgba(255, 255, 255, 0.95) !important;
-            border-radius: 14px !important;
-            border: 2px solid #F48FB1 !important;
-            padding: 6px !important;
-            box-shadow: 0 8px 24px rgba(136, 14, 79, 0.14) !important;
-        }}
-        div.stButton > button, div.stDownloadButton > button {{
-            background: linear-gradient(90deg, #E61A8D 0%, #AD1457 50%, #E61A8D 100%) !important;
-            background-size: 200% auto !important;
-            color: #FFFFFF !important;
-            font-weight: 800 !important;
-            font-size: 14.5px !important;
-            border-radius: 12px !important;
-            border: 2px solid #FDE047 !important;
-            padding: 12px 22px !important;
-            box-shadow: 0 6px 20px rgba(173, 20, 87, 0.38) !important;
-        }}
-        .persistent-credit-bar {{
-            position: fixed;
-            bottom: 12px;
-            left: 50%;
-            transform: translateX(-50%);
-            z-index: 9999;
-            background: linear-gradient(90deg, #880E4F 0%, #C2185B 50%, #880E4F 100%);
-            background-size: 200% auto;
-            color: #FFFFFF !important;
-            padding: 9px 26px;
-            border-radius: 30px;
-            border: 2px solid #FDE047;
-            font-size: 14px;
-            font-weight: 800;
-            letter-spacing: 0.6px;
-            box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6);
-            animation: shimmerSweep 4s linear infinite;
-            white-space: nowrap;
-        }}
-        .persistent-credit-bar span {{
-            color: #FDE047 !important;
-            font-weight: 900;
-            text-transform: uppercase;
-            letter-spacing: 1px;
-        }}
-    </style>
-    <div class="persistent-credit-bar">
-        Designed and Developed by - <span>SUMANTH MUTHAMALA</span>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown(get_theme_html(), unsafe_allow_html=True)
 
 
 # =====================================================================================
@@ -799,35 +666,166 @@ def _fallback_lines(cell, min_conf=0):
     return keep
 
 
+def _ocr_data(canvas, psm, whitelist=None):
+    """Words with position: [(text, conf, top, height)] for one image."""
+    global HAVE_TESSEROCR
+    if HAVE_TESSEROCR:
+        try:
+            api = _tess_api()
+            api.SetPageSegMode(tesserocr.PSM.SINGLE_BLOCK)
+            api.SetVariable("tessedit_char_whitelist", whitelist or "")
+            api.SetImage(Image.fromarray(canvas))
+            api.Recognize()
+            ri, out = api.GetIterator(), []
+            if ri is not None:
+                lv = tesserocr.RIL.WORD
+                while True:
+                    w = ri.GetUTF8Text(lv)
+                    if w and w.strip():
+                        l, t, r, bt = ri.BoundingBox(lv)
+                        out.append((w.strip(), float(ri.Confidence(lv)), t, bt - t))
+                    if not ri.Next(lv):
+                        break
+            return out
+        except Exception:
+            HAVE_TESSEROCR = False
+    cfg = f"--psm {psm} {TESS_FLAGS}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
+    try:
+        d = pytesseract.image_to_data(canvas, lang="eng", config=cfg, output_type=Output.DICT, timeout=120)
+    except RuntimeError:
+        return []
+    return [(t.strip(), float(c), int(tp), int(h)) for t, c, tp, h in zip(d["text"], d["conf"], d["top"], d["height"])
+            if t.strip() and float(c) >= 0]
+
+
+def _batch_ocr(strips, whitelist=None, per_call=20):
+    """OCR many one-line strips with few Tesseract calls: stack them in one tall image with white gaps,
+    read it once, hand every word back to the strip it sits in. Returns [(raw text, mean conf)]."""
+    GAP = 44
+    out = [("", 0.0)] * len(strips)
+    for s0 in range(0, len(strips), per_call):
+        chunk = strips[s0:s0 + per_call]
+        W = max(c.shape[1] for c in chunk) + 28
+        H = sum(c.shape[0] for c in chunk) + GAP * (len(chunk) + 1)
+        canvas = np.full((H, W), 255, np.uint8)
+        spans, y = [], GAP
+        for c in chunk:
+            h, w = c.shape[:2]
+            canvas[y:y + h, 14:14 + w] = c
+            spans.append((y, y + h))
+            y += h + GAP
+        per = [[] for _ in chunk]
+        for t, conf, top, hh in _ocr_data(canvas, 6, whitelist):
+            cy = top + hh / 2
+            k = min(range(len(spans)), key=lambda i: 0 if spans[i][0] - GAP / 2 <= cy <= spans[i][1] + GAP / 2
+                    else min(abs(cy - spans[i][0]), abs(cy - spans[i][1])))
+            per[k].append((t, conf))
+        for i, w in enumerate(per):
+            if w:
+                out[s0 + i] = (" ".join(t for t, _ in w), sum(c for _, c in w) / len(w))
+    return out
+
+
+def _finish(raw_txt, conf, whitelist, min_conf):
+    if not raw_txt or conf < min_conf:
+        return None, conf
+    txt = raw_txt
+    if not whitelist:
+        txt = re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9.,/()\-:'&# ]", " ", txt)).strip()
+        if len(txt) < 2:
+            return None, conf
+    return txt, conf
+
+
+# field -> (column, which bands, whitelist, min_conf, telugu_conf)
+_PLAN = (
+    ("name", "name", "head", None, 10, 75),
+    ("rel_name", "rel", "head", None, 10, 75),
+    ("rel_label", "rel", "tail", None, 10, TELUGU_CONF),
+    ("addr", "addr", "head", None, 10, TELUGU_CONF),
+    ("qual", "qual", "head", None, 10, TELUGU_CONF),
+    ("occ", "occ", "head", None, 10, TELUGU_CONF),
+    ("dob", "dob", "head", None, 10, TELUGU_CONF),
+    ("gen", "gen", "head", None, 10, TELUGU_CONF),
+    ("epic", "epic", "all", None, 10, TELUGU_CONF),
+)
+
+
+def _pick_bands(cell, mode, big_gap=26):
+    bands = _bands(cell)
+    if not bands or mode == "all":
+        return bands
+    if mode == "tail":
+        return bands[-1:]
+    keep = [bands[0]]
+    for prev, cur in zip(bands, bands[1:]):
+        if cur[0] - prev[1] > big_gap:
+            break
+        keep.append(cur)
+    return keep
+
+
 def read_page(img):
     ys, xs = detect_grid(img)
     if len(xs) < 10 or len(ys) < 4:
         return []
-    rows = []
+
+    def make_cell(y0, y1):
+        def cell(name, left_pad=4, right_pad=4):
+            c = COL[name]
+            return _strip_rules(img[y0:y1, max(0, xs[c] + left_pad):min(img.shape[1], xs[c + 1] - right_pad)])
+        return cell
+
+    # ---- phase 1: locate every English text band on the page (no OCR yet)
+    rows, txt_strips, txt_index, dig_strips = [], [], {}, []
     for r in range(2, len(ys) - 1):
         y0, y1 = ys[r] + 4, ys[r + 1] - 4
         if y1 - y0 < 150:
             continue
+        cell = make_cell(y0, y1)
+        ri = len(rows)
+        plan = {}
+        for field, col, mode, wl, mc, tc in _PLAN:
+            c = cell(col)
+            bands = _pick_bands(c, mode)
+            plan[field] = bands
+            for a, b in bands:
+                key = (ri, col, a, b)
+                if key not in txt_index:
+                    txt_index[key] = len(txt_strips)
+                    txt_strips.append(c[max(0, a - 4):min(c.shape[0], b + 5), :])
+        sl_cell = cell("sl", 6, 6)
+        sl_bands = _pick_bands(sl_cell, "head")
+        sl_idx = []
+        for a, b in sl_bands:
+            sl_idx.append(len(dig_strips))
+            dig_strips.append(sl_cell[max(0, a - 4):min(sl_cell.shape[0], b + 5), :])
+        rows.append(dict(cell=cell, plan=plan, sl_idx=sl_idx))
 
-        def cell(name, left_pad=4, right_pad=4):
-            c = COL[name]
-            x_start = max(0, xs[c] + left_pad)
-            x_end = min(img.shape[1], xs[c + 1] - right_pad)
-            return _strip_rules(img[y0:y1, x_start:x_end])
+    # ---- phase 2: few big OCR calls instead of ~60 tiny ones
+    txt_res = _batch_ocr(txt_strips) if txt_strips else []
+    dig_res = _batch_ocr(dig_strips, "0123456789") if dig_strips else []
 
-        rel_cache = {}
-        raw = dict(
-            sl=cell_text(cell("sl", 6, 6), "head", "0123456789", 25),
-            name=cell_text(cell("name"), telugu_conf=75),
-            rel_name=cell_text(cell("rel"), cache=rel_cache, telugu_conf=75),
-            rel_label=cell_text(cell("rel"), "tail", cache=rel_cache),
-            addr=cell_text(cell("addr")),
-            qual=cell_text(cell("qual")),
-            occ=cell_text(cell("occ")),
-            dob=cell_text(cell("dob")),
-            gen=cell_text(cell("gen")),
-            epic=cell_text(cell("epic"), "all", None, 10),
-        )
+    # ---- phase 3: assemble each voter row
+    out = []
+    for ri, row in enumerate(rows):
+        cell = row["cell"]
+        raw = {}
+        for field, col, mode, wl, mc, tc in _PLAN:
+            lines = []
+            for i, (a, b) in enumerate(row["plan"][field]):
+                t, conf = _finish(*txt_res[txt_index[(ri, col, a, b)]], wl, mc)
+                if mode == "head" and i > 0 and conf < tc:
+                    break
+                if t:
+                    lines.append(t)
+            raw[field] = lines
+        sl_lines = []
+        for i in row["sl_idx"]:
+            t, _c = _finish(*dig_res[i], "0123456789", 25)
+            if t:
+                sl_lines.append(t)
+        raw["sl"] = sl_lines
         if not raw["sl"]:
             sl_cell = cell("sl", 6, 6)
             for fx in (3, 2):
@@ -842,10 +840,9 @@ def read_page(img):
         if parse_dob(raw["dob"])[1]:
             big = cv2.resize(cell("dob"), None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
             raw["dob_retry"] = cell_text(
-                big, "head", "0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 10, 70
-            )
-        rows.append(raw)
-    return rows
+                big, "head", "0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 10, 70)
+        out.append(raw)
+    return out
 
 
 def file_digest(path):
@@ -961,9 +958,10 @@ def parse_gender(lines, relation):
 def parse_epic(lines):
     txt = " ".join(lines or [])
     txt = re.split(r"\b(?:PS|SI|Sl)\.?\s*No\.?", txt, flags=re.IGNORECASE)[0]
-    epic = re.search(r"\b([A-Za-z]{3})\s?(\d{7})\b", txt)
+    epic = re.search(r"\b([A-Za-z]{3})\s?([0-9OoIlSsB]{7})\b", txt)   # OCR may read 0 as O, 1 as I/l, 5 as S, 8 as B
     if epic:
-        epic = re.match(r"(.*)", epic.group(1) + epic.group(2))
+        digits = epic.group(2).translate(str.maketrans("OoIlSsB", "0011558"))
+        epic = re.match(r"(.*)", epic.group(1) + digits)
     ac = re.search(r"\b(\d{2,3}\s*-\s*[A-Za-z()]+)", txt)
     e = epic.group(1).upper() if epic else None
     if e and e.startswith("RON"):
@@ -1044,7 +1042,8 @@ def tidy_address(lines):
     door = re.match(r"\s*(?:(?:H\.?\s?No|D\.?\s?No)\.?:?\s*)?(\d[\dA-Za-z/\-]+)", txt)   # door no. printed again = start of the Telugu copy
     if door:
         rest = txt[door.end():]
-        again = re.search(r"(?<![\w/\-])" + re.escape(door.group(1)) + r"(?![\w/\-])", rest)
+        pat = r"\s?".join(re.escape(ch) for ch in door.group(1))   # tolerate OCR spaces inside "2-8 7/4E"
+        again = re.search(r"(?<![\w/\-])" + pat + r"(?![\w/\-])", rest)
         if again:
             txt = txt[:door.end()] + re.sub(r"[\s,]*(?:H\.?\s?No|D\.?\s?No)\.?:?\s*$", "", rest[:again.start()], flags=re.I)
     txt = re.sub(r"\s*,\s*", ", ", txt)
