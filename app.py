@@ -1,30 +1,31 @@
 """
 Graduate MLC Electoral Roll PDFs -> Purified Village-Wise Excel Console
 -----------------------------------------------------------------------
-Matches Reference 3 quality:
-  1. Auto-detects Mandal & Part No. from Page 1 (excluding school/center names)
-  2. Extracts all 100% of voter rows across all pages with throttle-safe disk caching
-  3. Cleanly separates English block from Telugu script below (zero gibberish in Names/Relations)
-  4. Purifies Villages, Hamlets & Thandas (prioritizing specific villages/thandas over generic 'Khammam')
-  5. Purifies Gender (Male / Female / Third Gender), Qualification, Occupation, DOB & EPIC
-  6. Exports styled multi-sheet Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
-     per-village sheets, and Review
+Pipeline:
+  1. Inspect Page 1 of each PDF to auto-detect Mandal & Part No. (with manual override)
+  2. Render PDF pages at configurable DPI
+  3. Detect table grid lines with OpenCV -> isolate every cell cleanly
+  4. Extract the English block of each cell (separating Telugu script below)
+  5. Purify all columns: Sl.No., Name, Relation, Village/Hamlet, Address,
+     Qualification, Occupation, Date of Birth, Male/Female/Third Gender, EPIC, Mandal, Part No.
+  6. Normalize villages & hamlets via master list + phonetic keys + fuzzy/prefix matching
+  7. Export styled Excel (.xlsx) & Compressed (.zip): Master_Roll, Village_Summary,
+     per-village tabs, and Review
 """
 import base64
+import gc
+import time
+import hashlib
+import pickle
+import threading
 from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 import difflib
-import gc
-import hashlib
 import io
 import os
-import pickle
 import re
-import shutil
 import tempfile
-import threading
-import time
 import zipfile
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
@@ -38,18 +39,18 @@ import pytesseract
 from pytesseract import Output
 import streamlit as st
 
-try:
+try:  # OPTIONAL fast OCR engine (persistent, no process start per call)
     import tesserocr
     HAVE_TESSEROCR = True
 except Exception:
     tesserocr = None
     HAVE_TESSEROCR = False
 
-OCR_VERSION = "v5_ref3_exact"
+OCR_VERSION = "v6"  # bump to invalidate the on-disk page cache after changing OCR logic
 CACHE_ROOT = os.path.join(tempfile.gettempdir(), "mlc_ocr_cache")
 
 # =====================================================================================
-# PAGE CONFIG
+# PAGE CONFIG (MUST BE CALLED ONCE BEFORE OTHER ST COMMANDS)
 # =====================================================================================
 st.set_page_config(
     page_title="Graduate MLC Electoral Roll Console | Khammam",
@@ -60,7 +61,7 @@ st.set_page_config(
 
 
 # =====================================================================================
-# RESOURCE & THROTTLE GUARD
+# RESOURCE GUARD (prevents the "Oh no. Error running app" crash caused by running out of RAM)
 # =====================================================================================
 def _read_int(path):
     try:
@@ -93,30 +94,31 @@ def mem_used_mb():
 
 
 def safe_workers():
+    """Each worker needs roughly 600-700 MB (page image + tesseract). Never exceed what the box can hold."""
     cores = os.cpu_count() or 1
-    by_mem = max(1, int(mem_limit_mb() // 900))
-    return max(1, min(cores, by_mem, 2))
+    by_mem = max(1, int(mem_limit_mb() // 750))
+    return max(1, min(cores, by_mem, 4))
 
 
-def wait_for_memory(max_wait=60):
+def wait_for_memory(max_wait=90):
+    """Pause new work while memory is above 80% so the server is never killed."""
     lim = mem_limit_mb()
     for _ in range(max_wait):
         used = mem_used_mb()
-        if used is None or used < 0.75 * lim:
+        if used is None or used < 0.80 * lim:
             return
         gc.collect()
-        time.sleep(0.8)
+        time.sleep(1)
 
 
-def cleanup_old_cache(days=2):
+def cleanup_old_cache(days=3):
     try:
         now = time.time()
-        if not os.path.isdir(CACHE_ROOT):
-            return
         for name in os.listdir(CACHE_ROOT):
             p = os.path.join(CACHE_ROOT, name)
             if now - os.path.getmtime(p) > days * 86400:
                 if os.path.isdir(p):
+                    import shutil
                     shutil.rmtree(p, ignore_errors=True)
                 else:
                     os.unlink(p)
@@ -182,76 +184,15 @@ MANDAL_VARIANT_MAP = {
     "tirumalayaplem": "Tirumalayapalem",
 }
 
-BUILTIN_VILLAGE_ALIASES = {
-    "peddathanda": "Peddathanda",
-    "peddathand": "Peddathanda",
-    "peddatanda": "Peddathanda",
-    "pedhathanda": "Peddathanda",
-    "pedathanda": "Peddathanda",
-    "pedatanda": "Peddathanda",
-    "pedhath": "Peddathanda",
-    "nadimithanda": "Nadimithanda",
-    "nadimithand": "Nadimithanda",
-    "nadimitanda": "Nadimithanda",
-    "chinnathanda": "Chinna Thanda",
-    "chinnatanda": "Chinna Thanda",
-    "padamatithanda": "Padamati Thanda",
-    "padamatitanda": "Padamati Thanda",
-    "janbadthanda": "Janbad Thanda",
-    "janbadtanda": "Janbad Thanda",
-    "naidupeta": "Naidupeta",
-    "naidupet": "Naidupeta",
-    "nayudupeta": "Naidupeta",
-    "nayudupet": "Naidupeta",
-    "naidupetakmmrural": "Naidupeta",
-    "naidupetakhammam": "Naidupeta",
-    "mvenkatayapalem": "M Venkatayapalem",
-    "mvenkataypalem": "M Venkatayapalem",
-    "mvenkatapalem": "M Venkatayapalem",
-    "mvpalem": "M Venkatayapalem",
-    "muthagudem": "Muthagudem",
-    "muthagudm": "Muthagudem",
-    "muthyalagudem": "Muthagudem",
-    "mangalagudem": "Mangalagudem",
-    "mangaligudem": "Mangalagudem",
-    "maddulapalli": "Maddulapalli",
-    "maddulapally": "Maddulapalli",
-    "madhulapalli": "Maddulapalli",
-    "madulapalli": "Maddulapalli",
-    "maddulappali": "Maddulapalli",
-    "gurralapadu": "Gurralapadu",
-    "tallampadu": "Tallampadu",
-    "edulapuram": "Edulapuram",
-    "yedulapuram": "Edulapuram",
-    "reddypalli": "Reddypalli",
-    "reddypally": "Reddypalli",
-    "gollagudem": "Gollagudem",
-    "gollapadu": "Gollagudem",
-    "kondapuram": "Kondapuram",
-    "pallegudem": "Pallegudem",
-    "kotthuru": "Kotthuru",
-    "kothuru": "Kotthuru",
-    "arekodu": "Arekodu",
-    "ponnekal": "Ponnekal",
-    "thirdhala": "Thirdhala",
-    "tirthala": "Thirdhala",
-    "gudimalla": "Gudimalla",
-    "chinnavenkatagiri": "Chinnavenkatagiri",
-    "polepally": "Polepally",
-    "polepalli": "Polepally",
-}
+DEFAULT_ALIASES = """Khammam Rural = Khammam
+M V Palem = M Venkatayapalem
+Mv Palem = M Venkatayapalem"""
 
-DEFAULT_ALIASES = ""
-
-GENERIC_PLACE_KEYS = {
-    "khammam", "khammama", "khammmam", "khammamrural", "khammamurban",
-    "khammamruralmandal", "khammamdt", "khammamdist", "khammamdistrict",
-    "telangana", "india", "village", "vilalge", "mandal", "mandalam",
-    "post", "road", "raod", "street", "colony", "coleny", "near", "main",
-    "bazar", "bazaar", "temple", "school", "center", "centre", "dist",
-    "district", "gp", "hno", "ward", "blocks", "division", "revenue",
-    "constituency", "graduates", "electoral", "roll", "muncipality",
-    "municipality", "township", "towenship", "apartment", "flat",
+NOT_A_VILLAGE = {
+    "khammam", "telangana", "india", "village", "mandal", "mandalam", "post", "road",
+    "street", "colony", "near", "main", "bazar", "bazaar", "temple", "school",
+    "center", "centre", "dist", "district", "gp", "hno", "ward", "blocks",
+    "division", "revenue", "constituency", "graduates", "electoral", "roll",
 }
 
 SEED_OCCUPATIONS = [
@@ -329,30 +270,13 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 GENDERS = ["Male", "Female", "Third Gender"]
 
 NOT_NAME_START = re.compile(
-    r"^(near|opp|opposite|behind|beside|ward|no|door|house|plot|flat|main|old|new|street|road|colony|sri|sai|rtc|kbr|tngos|green|laxmi|abhaya|temple|teachers|lecturers|indiramma|bestha|sc|bc)\b",
+    r"^(near|opp|opposite|behind|beside|ward|no|door|house|plot|flat|main|old|new)\b",
     re.I,
 )
 
-VALID_SHORT_NAME_TOKENS = {
-    "md", "sk", "ch", "kv", "nv", "pv", "rv", "sv", "tv", "mv", "bv", "gv",
-    "kb", "ks", "kr", "km", "kl", "kn", "kp", "kt", "vs", "vk", "vr", "vm",
-    "vn", "vp", "vt", "sr", "sp", "ss", "sn", "sm", "sl", "sb", "sd", "sg",
-    "ns", "nk", "nr", "nm", "np", "nt", "ps", "pk", "pr", "pm", "pn", "pt",
-    "rs", "rk", "rr", "rm", "rn", "rp", "rt", "ms", "mk", "mr", "mm", "mn",
-    "mp", "mt", "bs", "bk", "br", "bm", "bn", "bp", "bt", "ds", "dk", "dr",
-    "dm", "dn", "dp", "dt", "gs", "gk", "gr", "gm", "gn", "gp", "gt", "ts",
-    "tk", "tr", "tm", "tn", "tp", "tt", "ab", "ac", "ad", "ak", "al",
-    "am", "an", "ap", "ar", "as", "at", "av", "om", "sai", "ram", "rao", "das",
-    "lal", "roy", "sen", "ali", "beg", "sha", "taj", "nur", "dev", "raj", "jay",
-    "uma", "anu", "sri", "nch", "vns",
-}
-
-_TLS = threading.local()
-TESS_FLAGS = "--oem 1 -c tessedit_do_invert=0"
-
 
 # =====================================================================================
-# PERSISTENT BACKGROUND & STATIC STYLING (ANIMATIONS REMOVED)
+# PERSISTENT BACKGROUND & ANIMATED STYLING
 # =====================================================================================
 def get_background_css() -> str:
     cached_jpg = "/tmp/mlc_console_bg_opt.jpg"
@@ -424,6 +348,19 @@ def inject_theme():
             position: relative !important;
             z-index: 10 !important;
         }}
+        @keyframes fadeSlideUp {{
+            0% {{ opacity: 0; transform: translateY(14px); }}
+            100% {{ opacity: 1; transform: translateY(0); }}
+        }}
+        @keyframes goldBorderGlow {{
+            0% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
+            50% {{ box-shadow: 0 14px 36px rgba(230, 26, 141, 0.45), 0 0 18px rgba(255, 193, 7, 0.85); }}
+            100% {{ box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5); }}
+        }}
+        @keyframes shimmerSweep {{
+            0% {{ background-position: -200% center; }}
+            100% {{ background-position: 200% center; }}
+        }}
         .header-banner {{
             background: linear-gradient(135deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 240, 247, 0.90) 100%) !important;
             backdrop-filter: blur(12px) !important;
@@ -433,7 +370,7 @@ def inject_theme():
             border-radius: 18px;
             padding: 18px 24px;
             margin-bottom: 16px;
-            box-shadow: 0 8px 26px rgba(230, 26, 141, 0.25), 0 0 0 1.5px rgba(255, 215, 0, 0.5);
+            animation: fadeSlideUp 0.5s ease-out, goldBorderGlow 3.2s infinite ease-in-out;
         }}
         .header-badge {{
             display: inline-block;
@@ -448,6 +385,7 @@ def inject_theme():
             border: 1.5px solid #FDE047;
             margin-bottom: 8px;
             text-transform: uppercase;
+            animation: shimmerSweep 2.8s linear infinite;
         }}
         .header-banner h2 {{
             margin: 0;
@@ -520,6 +458,7 @@ def inject_theme():
             font-weight: 800;
             letter-spacing: 0.6px;
             box-shadow: 0 6px 22px rgba(136, 14, 79, 0.45), 0 0 12px rgba(253, 224, 71, 0.6);
+            animation: shimmerSweep 4s linear infinite;
             white-space: nowrap;
         }}
         .persistent-credit-bar span {{
@@ -536,7 +475,7 @@ def inject_theme():
 
 
 # =====================================================================================
-# 1. TEXT NORMALISATION, NAME/RELATION PURIFICATION & PAGE-1 MANDAL EXTRACTION
+# 1. TEXT NORMALISATION & PAGE-1 MANDAL / PART EXTRACTION
 # =====================================================================================
 def norm_key(s: str) -> str:
     s = re.sub(r"[^a-z ]", " ", (s or "").lower())
@@ -555,60 +494,15 @@ def sim(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def _is_telugu_ocr_gibberish(word: str) -> bool:
-    w = re.sub(r"[^A-Za-z]", "", word)
-    if not w:
-        return True
-    low = w.lower()
-
-    if low in VALID_SHORT_NAME_TOKENS:
-        return False
-    if len(w) == 1:
-        return False
-    if "q" in low and "qu" not in low:
-        return True
-    if re.match(r"^(cn|qd|qp|dp|ds|dt|sd|sg|sb|sp|sr|st|sk|sn|sm|sl|hr|hl|hm|hn|hp|ht|vr|vl|vn|vm|vp|vt|zr|zl|zn|zm|zp|zt|xz|zx|bx|cx|dx|fx|gx|hx|jx|kx|lx|mx|nx|px|qx|rx|sx|tx|vx|wx)", low):
-        if not re.match(r"^(sri|sree|srinu|shiva|shankar|shanthi|shaik|shyam|shobha|shruti|shravan|shravani|shreya|sk|sn|sm|sp|sr|ss|st|sv)", low):
-            return True
-    if re.search(r"[bcdfghjklmnpqrstvwxyz]{4,}", low):
-        if not re.search(r"(nch|nth|rth|lth|shw|ksh|ndr|mpr|str|chr|thr|shr|chh)", low):
-            return True
-    if re.search(r"(.)\1\1", low):
-        return True
-    if len(low) >= 2 and not re.search(r"[aeiouy]", low):
-        return True
-    if len(low) == 2 and low not in VALID_SHORT_NAME_TOKENS:
-        return True
-    return False
-
-
 def tidy_name(s: str) -> str:
-    s = re.sub(r"[\u0C00-\u0C7F]+", " ", s or "")
-    s = re.sub(r"[^A-Za-z .'\-]", " ", s)
+    s = re.sub(r"[^A-Za-z .'\-]", " ", s or "")
     s = re.sub(r"\s+", " ", s).strip(" .-'")
-
-    raw_words = s.split()
-    clean_words = []
-    for w in raw_words:
-        w_strip = w.strip(".'-")
-        if not w_strip:
+    words = []
+    for w in s.split():
+        if w.lower() in {"father", "mother", "husband", "wife", "other"}:
             continue
-        low = w_strip.lower()
-        if low in {"father", "mother", "husband", "wife", "other", "telangana", "palair", "khammam"}:
-            continue
-        if len(clean_words) >= 2 and _is_telugu_ocr_gibberish(w_strip):
-            break
-        if _is_telugu_ocr_gibberish(w_strip):
-            continue
-
-        formatted = w_strip if (len(w_strip) <= 2 and w_strip.isupper()) else w_strip.capitalize()
-        if clean_words and formatted.lower() == clean_words[0].lower() and len(clean_words) >= 2:
-            continue
-        if clean_words and formatted.lower() == clean_words[-1].lower():
-            continue
-        clean_words.append(formatted)
-
-    return " ".join(clean_words)
+        words.append(w if (len(w) <= 2 and w.isupper()) else w.capitalize())
+    return " ".join(words)
 
 
 def smart_title(s: str) -> str:
@@ -654,7 +548,13 @@ def consolidate(values, min_anchor=4, seeds=SEED_OCCUPATIONS):
     return out
 
 
+@st.cache_data(show_spinner=False)
+def cached_page1(digest: str, pdf_path: str, filename: str):
+    return extract_mandal_and_part_from_page1(pdf_path, filename)
+
+
 def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
+    """Extracts Mandal name and Part No. from Page 1 without mistaking school/center names for Mandal."""
     mandal, part = "", ""
     base = os.path.splitext(filename)[0]
     p_match = re.search(r"(?:^|[_\-\s])P?(\d{2,4})$", base, re.IGNORECASE)
@@ -662,9 +562,8 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
         part = p_match.group(1)
 
     try:
-        pil_p1 = convert_from_path(pdf_path, dpi=180, first_page=1, last_page=1, grayscale=True)[0]
+        pil_p1 = convert_from_path(pdf_path, dpi=200, first_page=1, last_page=1, grayscale=True)[0]
         txt_p1 = pytesseract.image_to_string(pil_p1, lang="eng", config=f"--psm 6 {TESS_FLAGS}")
-        del pil_p1
         flat_lower = re.sub(r"\s+", " ", (txt_p1 or "").lower())
 
         for m_canon in sorted(KHAMMAM_DISTRICT_MANDALS, key=len, reverse=True):
@@ -710,13 +609,8 @@ def extract_mandal_and_part_from_page1(pdf_path: str, filename: str):
     return mandal, part
 
 
-@st.cache_data(show_spinner=False)
-def cached_page1(digest: str, pdf_path: str, filename: str):
-    return extract_mandal_and_part_from_page1(pdf_path, filename)
-
-
 # =====================================================================================
-# 2. OCR (PER-CELL, STRICT FIRST-ENGLISH-BLOCK ISOLATION, ZERO TELUGU BLEED)
+# 2. OCR (PER-CELL, ZERO LEFT-BORDER CLIPPING, ENGLISH BLOCK ONLY)
 # =====================================================================================
 def _group(a, gap=6):
     if len(a) == 0:
@@ -742,7 +636,34 @@ def detect_grid(img):
     return ys, xs
 
 
-def _bands(cell, min_h=8, gap=5):
+def _strip_rules(c):
+    """Whiten the table's ruling lines. Left in, they join every text line into ONE band, so Telugu
+    lines get read as English garbage and the digit/gender cells fail."""
+    if c.ndim == 3:
+        c = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY)
+    c = c.copy()
+    ink = c < 165
+    c[:, ink.mean(0) > 0.6] = 255
+    c[ink.mean(1) > 0.8, :] = 255
+    return c
+
+
+def _bands(cell, min_h=12, gap=7, _split=True):
+    out = _bands_raw(cell, min_h, gap)
+    if not _split:
+        return out
+    final = []
+    for a, b in out:
+        if b - a > 60:   # two lines fused (English + Telugu touching) -> cut at the thin valley between them
+            sub = _bands_raw(cell[a:b + 1], min_h, 2)
+            if len(sub) > 1:
+                final += [(a + x, a + y) for x, y in sub]
+                continue
+        final.append((a, b))
+    return final
+
+
+def _bands_raw(cell, min_h=12, gap=7):
     g = cv2.cvtColor(cell, cv2.COLOR_BGR2GRAY) if cell.ndim == 3 else cell
     rows = (g < 165).sum(1) > 1
     out, start, last = [], None, None
@@ -760,7 +681,12 @@ def _bands(cell, min_h=8, gap=5):
     return out
 
 
+_TLS = threading.local()
+TESS_FLAGS = "--oem 1 -c tessedit_do_invert=0"
+
+
 def _tess_api():
+    """One persistent tesserocr engine per thread (model loaded once, not per call)."""
     api = getattr(_TLS, "api", None)
     if api is None:
         api = tesserocr.PyTessBaseAPI(lang="eng", oem=tesserocr.OEM.LSTM_ONLY)
@@ -770,6 +696,7 @@ def _tess_api():
 
 
 def _ocr_words(strip, psm, whitelist=None):
+    """Return [(word, confidence)] using the fastest engine available."""
     global HAVE_TESSEROCR
     if HAVE_TESSEROCR:
         try:
@@ -790,33 +717,43 @@ def _ocr_words(strip, psm, whitelist=None):
                         break
             return out
         except Exception:
-            HAVE_TESSEROCR = False
+            HAVE_TESSEROCR = False  # engine unusable here -> stay on pytesseract from now on
     cfg = f"--psm {psm} {TESS_FLAGS}" + (f" -c tessedit_char_whitelist={whitelist}" if whitelist else "")
     try:
-        d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT, timeout=40)
-    except RuntimeError:
+        d = pytesseract.image_to_data(strip, lang="eng", config=cfg, output_type=Output.DICT, timeout=45)
+    except RuntimeError:  # tesseract hung on this tiny strip -> skip it instead of losing the whole page
         return []
     return [(t.strip(), float(c)) for t, c in zip(d["text"], d["conf"]) if t.strip() and float(c) >= 0]
 
 
-def _ocr_strip(strip, whitelist=None, min_conf=10):
+def _ocr_strip_c(strip, whitelist=None, min_conf=10):
+    """OCR one text band -> (text or None, mean confidence)."""
     if strip is None or strip.size == 0:
-        return None
-    strip = cv2.copyMakeBorder(
-        strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT,
-        value=255 if strip.ndim == 2 else (255, 255, 255),
-    )
-    psm = 6 if strip.shape[0] > 80 else 7
+        return None, 0.0
+    strip = cv2.copyMakeBorder(strip, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255 if strip.ndim == 2 else (255, 255, 255))
+    psm = 6 if strip.shape[0] > 90 else 7
     words = _ocr_words(strip, psm, whitelist)
-    if not words or sum(c for _, c in words) / len(words) < min_conf:
-        return None
+    if not words:
+        return None, 0.0
+    conf = sum(c for _, c in words) / len(words)
+    if conf < min_conf:
+        return None, conf
     txt = " ".join(t for t, _ in words)
-    if not whitelist and not re.fullmatch(r"[A-Za-z0-9.,/()\-:'&# ]+", txt):
-        return None
-    return txt
+    if not whitelist:
+        txt = re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9.,/()\-:'&# ]", " ", txt)).strip()
+        if len(txt) < 2:
+            return None, conf
+    return txt, conf
 
 
-def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=18, cache=None):
+def _ocr_strip(strip, whitelist=None, min_conf=10):
+    return _ocr_strip_c(strip, whitelist, min_conf)[0]
+
+
+TELUGU_CONF = 40  # a later band read below this is Telugu script mis-read as English (digits lower real conf to ~55)
+
+
+def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=26, cache=None, telugu_conf=TELUGU_CONF):
     bands = _bands(cell)
     if not bands:
         return []
@@ -830,14 +767,16 @@ def cell_text(cell, mode="head", whitelist=None, min_conf=10, big_gap=18, cache=
             keep.append(cur)
         bands = keep
     lines = []
-    for a, b in bands:
+    for i, (a, b) in enumerate(bands):
         key = (a, b, whitelist, min_conf)
         if cache is not None and key in cache:
-            t = cache[key]
+            t, conf = cache[key]
         else:
-            t = _ocr_strip(cell[max(0, a - 4):min(cell.shape[0], b + 5), :], whitelist, min_conf)
+            t, conf = _ocr_strip_c(cell[max(0, a - 4):min(cell.shape[0], b + 5), :], whitelist, min_conf)
             if cache is not None:
-                cache[key] = t
+                cache[key] = (t, conf)
+        if mode == "head" and not whitelist and i > 0 and conf < telugu_conf:
+            break  # Telugu line (read as garbage) - the English block has ended
         if t:
             lines.append(t)
     return lines
@@ -860,65 +799,61 @@ def _fallback_lines(cell, min_conf=0):
     return keep
 
 
-def read_page(img, dpi=220):
+def read_page(img):
     ys, xs = detect_grid(img)
     if len(xs) < 10 or len(ys) < 4:
         return []
-
-    min_row_h = max(75, int(dpi * 0.42))
-    big_gap = max(12, int(dpi * 0.065))
     rows = []
-
     for r in range(2, len(ys) - 1):
-        y0, y1 = ys[r] + 3, ys[r + 1] - 3
-        rh = y1 - y0
-        if rh < min_row_h:
+        y0, y1 = ys[r] + 4, ys[r + 1] - 4
+        if y1 - y0 < 150:
             continue
 
-        def cell(name, left_pad=1, right_pad=2, y_frac0=0.0, y_frac1=1.0):
+        def cell(name, left_pad=4, right_pad=4):
             c = COL[name]
             x_start = max(0, xs[c] + left_pad)
             x_end = min(img.shape[1], xs[c + 1] - right_pad)
-            cy0 = max(0, y0 + int(rh * y_frac0))
-            cy1 = min(img.shape[0], y0 + int(rh * y_frac1))
-            return img[cy0:cy1, x_start:x_end]
+            return _strip_rules(img[y0:y1, x_start:x_end])
 
-        name_top = cell("name", 1, 2, 0.00, 0.48)
-        rel_top = cell("rel", 1, 2, 0.00, 0.48)
-        rel_bot = cell("rel", 1, 2, 0.72, 0.99)
-        addr_top = cell("addr", 1, 2, 0.00, 0.50)
-        gen_top = cell("gen", 1, 2, 0.00, 0.55)
-
+        rel_cache = {}
         raw = dict(
-            sl=cell_text(cell("sl", 6, 6), "all", "0123456789", 20, big_gap),
-            name=cell_text(name_top, "head", None, 8, big_gap),
-            rel_name=cell_text(rel_top, "head", None, 8, big_gap),
-            rel_label=cell_text(rel_bot, "tail", None, 8, big_gap),
-            addr=cell_text(addr_top, "head", None, 8, big_gap),
-            qual=cell_text(cell("qual", 1, 2), "head", None, 10, big_gap),
-            occ=cell_text(cell("occ", 1, 2), "head", None, 10, big_gap),
-            dob=cell_text(cell("dob", 1, 2), "head", None, 10, big_gap),
-            gen=cell_text(gen_top, "all", None, 8, big_gap),
-            epic=cell_text(cell("epic", 1, 2), "all", None, 10, big_gap),
+            sl=cell_text(cell("sl", 6, 6), "head", "0123456789", 25),
+            name=cell_text(cell("name"), telugu_conf=75),
+            rel_name=cell_text(cell("rel"), cache=rel_cache, telugu_conf=75),
+            rel_label=cell_text(cell("rel"), "tail", cache=rel_cache),
+            addr=cell_text(cell("addr")),
+            qual=cell_text(cell("qual")),
+            occ=cell_text(cell("occ")),
+            dob=cell_text(cell("dob")),
+            gen=cell_text(cell("gen")),
+            epic=cell_text(cell("epic"), "all", None, 10),
         )
-
-        if not raw["name"]:
-            raw["name"] = _fallback_lines(cell("name", 1, 2, 0.00, 0.50))
-        if not raw["rel_name"]:
-            raw["rel_name"] = _fallback_lines(cell("rel", 1, 2, 0.00, 0.52))
-        if not raw["rel_label"]:
-            raw["rel_label"] = cell_text(cell("rel", 1, 2), "tail", None, 8, big_gap)
+        if not raw["sl"]:
+            sl_cell = cell("sl", 6, 6)
+            for fx in (3, 2):
+                big_sl = cv2.resize(sl_cell, None, fx=fx, fy=fx, interpolation=cv2.INTER_CUBIC)
+                raw["sl"] = cell_text(big_sl, "head", "0123456789", 5, 120)
+                if raw["sl"]:
+                    break
         if not raw["addr"]:
-            raw["addr"] = _fallback_lines(cell("addr", 1, 2, 0.00, 0.52))
+            raw["addr"] = _fallback_lines(cell("addr"))
         if not raw["qual"]:
-            raw["qual"] = _fallback_lines(cell("qual", 1, 2))
+            raw["qual"] = _fallback_lines(cell("qual"))
         if parse_dob(raw["dob"])[1]:
-            big = cv2.resize(cell("dob", 1, 2), None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            big = cv2.resize(cell("dob"), None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
             raw["dob_retry"] = cell_text(
-                big, "head", "0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 10, big_gap * 2
+                big, "head", "0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 10, 70
             )
         rows.append(raw)
     return rows
+
+
+def file_digest(path):
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def process_page(args):
@@ -926,7 +861,7 @@ def process_page(args):
     cdir = os.path.join(CACHE_ROOT, f"{digest}_{dpi}_{OCR_VERSION}")
     cfile = os.path.join(cdir, f"{page_no}.pkl")
     try:
-        if os.path.exists(cfile):
+        if os.path.exists(cfile):  # resume: page already read earlier
             with open(cfile, "rb") as f:
                 return page_no, pickle.load(f), None
     except Exception:
@@ -934,7 +869,7 @@ def process_page(args):
     try:
         pil = convert_from_path(pdf_path, dpi=dpi, first_page=page_no, last_page=page_no, grayscale=True)[0]
         img = np.array(pil.convert("L"))
-        rows = read_page(img, dpi=dpi)
+        rows = read_page(img)
         del pil, img
         for r in rows:
             r["page"] = page_no
@@ -976,58 +911,59 @@ def parse_dob(lines):
 def parse_relation(rel_names, rel_labels):
     label = None
     for t in reversed(rel_labels or []):
-        for w in reversed(re.findall(r"[A-Za-z]+", t)):
-            label = closest(w, RELATIONS, 0.65)
+        for w in reversed(t.split()):
+            label = closest(w, RELATIONS, 0.6)
             if label:
                 break
         if label:
             break
     if not label:
         for t in reversed(rel_names or []):
-            for w in reversed(re.findall(r"[A-Za-z]+", t)):
-                label = closest(w, RELATIONS, 0.75)
+            for w in reversed(t.split()):
+                label = closest(w, RELATIONS, 0.72)
                 if label:
                     break
-            if label:
-                break
-
-    cleaned_parts = []
+    names = []
     for t in (rel_names or []):
-        words = [w for w in t.split() if not closest(re.sub(r"[^A-Za-z]", "", w), RELATIONS, 0.80)]
+        words = [w for w in t.split() if not closest(w, RELATIONS, 0.82)]
         if words:
-            cleaned_parts.append(" ".join(words))
-
-    clean_rel_name = tidy_name(" ".join(cleaned_parts))
-    return clean_rel_name, label
+            names.append(" ".join(words))
+    return tidy_name(join_wrapped(names)), label
 
 
 def parse_gender(lines, relation):
-    txt = " ".join(lines or []).strip()
+    txt = " ".join(lines or "").strip() if not isinstance(lines, str) else lines
     low = txt.lower()
-
     if "third" in low or "trans" in low:
         return "Third Gender", ""
-
-    alpha_words = re.findall(r"[A-Za-z]+", low)
-    for w in alpha_words:
-        if w in {"female", "fem", "emale"} or closest(w, ["Female"], 0.80):
+    words = re.findall(r"[a-z]+", low)
+    for w in words:                      # exact words first, Female before Male
+        if w in {"female", "femal", "emale", "female"}:
             return "Female", ""
-    for w in alpha_words:
-        if w in {"male", "mal", "ale"} or closest(w, ["Male"], 0.82):
+    for w in words:
+        if w in {"male", "mal", "ale"}:
             return "Male", ""
-
-    if relation == "Husband":
-        return "Female", ""
+    best, score = None, 0.0               # fuzzy: pick the CLOSER of the two, never first-come
+    for w in words:
+        for g in ("male", "female"):
+            r = sim(w, g)
+            if r > score:
+                best, score = g, r
+    if best and score >= 0.7:
+        return best.capitalize(), ""
     if relation == "Wife":
-        return "Male", ""
-
-    return "Female", ""
+        return "Female", "gender inferred from relation"
+    if relation == "Husband":
+        return "Female", "gender inferred from relation"
+    return "Male", "gender unreadable - verify"
 
 
 def parse_epic(lines):
     txt = " ".join(lines or [])
     txt = re.split(r"\b(?:PS|SI|Sl)\.?\s*No\.?", txt, flags=re.IGNORECASE)[0]
-    epic = re.search(r"\b([A-Za-z]{3}\d{7})\b", txt)
+    epic = re.search(r"\b([A-Za-z]{3})\s?(\d{7})\b", txt)
+    if epic:
+        epic = re.match(r"(.*)", epic.group(1) + epic.group(2))
     ac = re.search(r"\b(\d{2,3}\s*-\s*[A-Za-z()]+)", txt)
     e = epic.group(1).upper() if epic else None
     if e and e.startswith("RON"):
@@ -1084,21 +1020,33 @@ def clean_occupation_value(raw_lines):
     return smart_title(rep)
 
 
-def tidy_address(lines):
-    txt = ""
+def join_wrapped(lines):
+    """Join OCR lines. A line that continues in lower case ('Mangal' / 'agudem') is a word the
+    PDF wrapped in the middle, so it is glued without a space."""
+    out = ""
     for t in lines or []:
-        t = re.sub(r"[\u0C00-\u0C7F]+", " ", t).strip()
+        t = t.strip()
         if not t:
             continue
-        if txt and re.fullmatch(r"[a-z]{1,4}", t):
-            txt += t
+        if out and re.match(r"[a-z]", t) and not out.endswith((",", " ", "-", "/")):
+            out += t
         else:
-            txt += (" " if txt else "") + t
-    door = re.match(r"\s*([0-9][0-9A-Za-z/\-]*)", txt)
+            out += (" " if out else "") + t
+    return out
+
+
+def tidy_address(lines):
+    txt = join_wrapped(lines)
+    txt = re.sub(r"^\s*(\d+)\s+(\d+)\b(?=\s*,)", r"\1-\2", txt)          # "2 129,Khammam" -> "2-129,Khammam"
+    m = re.match(r"\s*(\d[\dA-Za-z/\-]*)\s+([A-Za-z].*)$", txt)         # "6-20 Peddathanda", "2-87 Maddulapalli, Sc Colony"
+    if m and not re.match(r"\s*\S+\s*,", txt):
+        txt = f"{m.group(1)}, {m.group(2)}"
+    door = re.match(r"\s*(?:(?:H\.?\s?No|D\.?\s?No)\.?:?\s*)?(\d[\dA-Za-z/\-]+)", txt)   # door no. printed again = start of the Telugu copy
     if door:
-        again = txt.find(door.group(1), len(door.group(1)) + 2)
-        if again > 0:
-            txt = txt[:again]
+        rest = txt[door.end():]
+        again = re.search(r"(?<![\w/\-])" + re.escape(door.group(1)) + r"(?![\w/\-])", rest)
+        if again:
+            txt = txt[:door.end()] + re.sub(r"[\s,]*(?:H\.?\s?No|D\.?\s?No)\.?:?\s*$", "", rest[:again.start()], flags=re.I)
     txt = re.sub(r"\s*,\s*", ", ", txt)
     return re.sub(r"\s+", " ", txt).strip(" ,")
 
@@ -1111,119 +1059,261 @@ def tidy_sl(lines):
     return None
 
 
+_CONFUSE = (("rn", "m"), ("vv", "w"), ("cl", "d"), ("0", "o"), ("1", "l"), ("i", "l"), ("5", "s"), ("8", "b"))
+
+
+def _confusion_key(w):
+    w = w.lower()
+    for a_, b_ in _CONFUSE:
+        w = w.replace(a_, b_)
+    return w
+
+
+def purify_person_names(names, rel_names, min_common=3):
+    """Fix OCR look-alike slips (rn/m, I/l, 0/O ...) by following the spelling the same roll uses for
+    that word many times. Genuinely different names (Venkateswar / Venkateswarlu) are never merged."""
+    def words(v):
+        return re.findall(r"[A-Za-z]+", v or "")
+
+    freq = Counter()
+    for col in (names, rel_names):
+        for v in col.dropna():
+            for w in words(v):
+                if len(w) >= 3:
+                    freq[w.lower()] += 1
+    by_key = defaultdict(list)
+    by_initial = defaultdict(list)
+    for w, c in freq.items():
+        if c >= min_common:
+            by_key[_confusion_key(w)].append(w)
+            by_initial[w[0]].append(w)
+
+    def snap(w):
+        lw = w.lower()
+        if len(lw) < 4 or freq.get(lw, 0) >= min_common:
+            return w
+        cands = [c for c in by_key.get(_confusion_key(lw), []) if c != lw and freq[c] >= 3 * freq[lw]]
+        if cands:
+            return max(cands, key=lambda c: freq[c]).capitalize()
+        if freq.get(lw, 0) == 1 and len(lw) >= 5:    # one letter missing/extra INSIDE a word seen 8+ times elsewhere
+            for c in by_initial.get(lw[0], []):
+                if freq[c] >= 8 and c[-1] == lw[-1] and abs(len(c) - len(lw)) == 1 and sim(c, lw) >= 0.9:
+                    short, long_ = sorted((c, lw), key=len)
+                    if any(long_[:i] + long_[i + 1:] == short for i in range(1, len(long_) - 1)):
+                        return c.capitalize()
+        return w
+
+    def fix(v):
+        if not isinstance(v, str) or not v:
+            return v
+        return " ".join(snap(w) if (len(w) > 2 or not w.isupper()) else w for w in v.split())
+
+    return names.map(fix), rel_names.map(fix)
+
+
 # =====================================================================================
-# 4. VILLAGE / HAMLET / THANDA PURIFICATION (MATCHES REFERENCE 3 HIERARCHY)
+# 4. VILLAGE PURIFICATION
 # =====================================================================================
 class VillageIndex:
     def __init__(self, canon, cutoff=0.82, mandal="", aliases=None):
-        merged_aliases = dict(BUILTIN_VILLAGE_ALIASES)
-        for k, v in (aliases or {}).items():
-            merged_aliases[norm_key(k)] = v
-        self.aliases = merged_aliases
-
-        all_canon = list(canon) + list(dict.fromkeys(merged_aliases.values()))
-        self.canon = list(dict.fromkeys(c.strip() for c in all_canon if c.strip()))
+        self.canon = list(dict.fromkeys(c.strip() for c in canon if c.strip()))
         self.keys = {c: norm_key(c) for c in self.canon}
         self.cutoff = cutoff
         self.mandal_key = norm_key(mandal)
-
-        self.generic_keys = set(GENERIC_PLACE_KEYS)
-        if self.mandal_key:
-            self.generic_keys.add(self.mandal_key)
+        self.fallback = {c for c, k in self.keys.items() if (self.mandal_key and k == self.mandal_key) or k in GENERIC_PLACES}
+        self.not_village = {k for k in NOT_A_VILLAGE if k != self.mandal_key and k != "khammam"}
+        self.aliases = {norm_key(k): v for k, v in (aliases or {}).items()}
+        self.generic = next((c for c, k in self.keys.items() if k == norm_key("Khammam")), None)
 
     def match_token(self, tok):
+        v, sc = self._match_core(tok)
+        if v is None and " " in (tok or "").strip():
+            words = re.findall(r"[A-Za-z]{4,}", tok)
+            cands = []
+            for w in words + [" ".join(p) for p in zip(words, words[1:])]:
+                v2, s2 = self._match_core(w)
+                if v2 and s2 >= 0.9 and v2 not in self.fallback:
+                    cands.append((s2, v2))
+            if cands:
+                return max(cands)[1], 0.9
+        return v, sc
+
+    def nearest(self, tok, floor=0.75):
         k = norm_key(tok)
-        if len(k) < 4 or k in self.generic_keys:
+        best, score = None, 0.0
+        for c, ck in self.keys.items():
+            if c in self.fallback:
+                continue
+            r = sim(k, ck)
+            if r > score:
+                best, score = c, r
+        return (best, score) if score >= floor else (None, score)
+
+    def _match_core(self, tok):
+        k = norm_key(tok)
+        if len(k) < 5 or k in self.not_village:
             return None, 0.0
         if k in self.aliases:
             return self.aliases[k], 1.0
-
-        pref = [c for c, ck in self.keys.items() if ck not in self.generic_keys and len(k) >= 6 and ck.startswith(k)]
+        if self.generic and any(sim(k, g) >= 0.8 for g in GENERIC_PLACES):
+            return self.generic, 1.0
+        if self.generic and all(any(sim(norm_key(w), g) >= 0.8 for g in GENERIC_WORDS) for w in re.findall(r"[A-Za-z]+", tok)):
+            return self.generic, 1.0   # "Khammam Rural Khammam", "Rural Mandal" ...
+        best, score = None, 0.0
+        pref = [c for c, ck in self.keys.items() if len(k) >= 6 and ck.startswith(k)]
         if pref:
             return min(pref, key=lambda c: len(self.keys[c])), 0.95
-
-        best, score = None, 0.0
         for c, ck in self.keys.items():
-            if ck in self.generic_keys:
-                continue
             r = 1.0 if k == ck else sim(k, ck)
-            if len(ck) >= 7 and ck in k:
-                r = max(r, 0.92)
+            if len(ck) >= 8 and ck in k:
+                r = max(r, 0.9)
             if r > score:
                 best, score = c, r
         return (best, score) if score >= self.cutoff else (None, score)
 
     def purify(self, address):
-        if not (address or "").strip():
+        v, s, f = self._purify(address)
+        if v and f"{v} Thanda" in self.canon and any(
+            norm_key(w) == "tanda" or sim(norm_key(w), "tanda") >= 0.8
+            for w in re.findall(r"[A-Za-z]{4,}", address or "")
+        ):
+            v = f"{v} Thanda"
+        return v, s, f
+
+    def _purify(self, address):
+        toks = [t.strip() for t in re.split(r"[,;]", address or "") if t.strip()]
+        raw_toks = list(toks)
+        toks = [toks[0]] + [clean_village_token(t) for t in toks[1:]] if toks else toks
+        toks = [toks[0]] + [t for t in toks[1:] if t] if toks else toks
+        if not toks:
             return "", 0.0, "empty address"
 
-        thanda_m = re.search(
-            r"\b([A-Za-z]{4,16})\s*(?:thanda|tanda|thand|tand)\b|\b([A-Za-z]{4,16}(?:thanda|tanda|thand|tand))\b",
-            address,
-            re.IGNORECASE,
-        )
-        if thanda_m:
-            raw_t = thanda_m.group(0)
-            v_t, s_t = self.match_token(raw_t)
-            if v_t:
-                return v_t, s_t, ""
+        first, fscore = (None, 0.0)
+        if len(toks) > 1:
+            first, fscore = self.match_token(toks[1])
+        if first and first not in self.fallback:
+            return first, fscore, ""
 
-        toks = [t.strip() for t in re.split(r"[,;]", address) if t.strip()]
         best, bscore = None, 0.0
         for t in toks[1:] + toks[:1]:
-            words = re.findall(r"[A-Za-z]{2,}", t)
-            cands = [t] + [" ".join(words[i:i + 2]) for i in range(len(words) - 1)] + [w for w in words if len(w) >= 5]
+            cands = [t] + re.findall(r"[A-Za-z]{5,}", t)
             for c in cands:
                 v, s = self.match_token(c)
-                if v and s > bscore:
+                if v and v not in self.fallback and s > bscore:
                     best, bscore = v, s
-
+        if bscore < 0.9:   # colony/building tokens were skipped above, but may still end with a village name
+            for t in raw_toks[1:]:
+                if clean_village_token(t):
+                    continue
+                for w in re.findall(r"[A-Za-z]{5,}", t):
+                    v, s2 = self.match_token(w)
+                    if v and v not in self.fallback and s2 >= 0.9 and s2 > bscore:
+                        best, bscore = v, s2
         if best:
             return best, bscore, "" if bscore >= 0.85 else "village fuzzy-matched"
+        if first:
+            return first, fscore, ""
 
-        if re.search(r"\bkhamm?am\b", address, re.IGNORECASE):
-            return "Khammam", 0.90, ""
-
+        for w in re.findall(r"[A-Za-z]{5,}", address or ""):
+            v, s = self.match_token(w)
+            if v and s > bscore:
+                best, bscore = v, s
+        if best:
+            return best, bscore, "village found in address words"
         return "", 0.0, "village not matched"
 
 
+BUILDING_WORDS = {
+    "towers", "tower", "apartment", "apartments", "complex", "residency", "enclave", "colony", "nagar",
+    "road", "street", "layout", "flat", "flats", "hno", "dno", "block", "gardens", "garden", "lane",
+    "ward", "market", "bazar", "bazaar", "temple", "school", "office", "hospital", "mosque", "church",
+    "bank", "park", "township", "villas", "villa", "heights", "plaza", "mall", "avenue", "cross",
+}
+GENERIC_WORDS = {norm_key(x) for x in ("khammam", "rural", "urban", "mandal")}
+GENERIC_PLACES = {norm_key(x) for x in ("khammam", "khammam rural", "khammam urban", "khammam mandal")}
+VILLAGE_NOISE = {"mandal", "district", "dist", "municipality", "muncipality", "village", "post", "beside", "near"}
+
+
+def clean_village_token(t):
+    """'Gurralapadu 575-94' -> 'Gurralapadu';  'Khammam Rural Mandal' -> 'Khammam Rural'."""
+    t = re.sub(r"\S*\d\S*", " ", t or "")
+    words = [w for w in re.findall(r"[A-Za-z]+", t)
+             if w.lower() not in VILLAGE_NOISE and sim(w.lower(), "village") < 0.8 and sim(w.lower(), "district") < 0.85]
+    if any(w.lower() in BUILDING_WORDS or w.lower().endswith(("nagar", "colony", "apartment", "apartments", "towers")) for w in words):
+        return ""   # "Karthikeya Towers", "Sc Colony", "Mothi Nagar" are places inside a village, not villages
+    return " ".join(words).strip()
+
+
 def clean_candidate(tok):
-    if not re.fullmatch(r"[A-Za-z][A-Za-z .'\-]{4,}", tok or ""):
-        return False
-    if NOT_NAME_START.match(tok.strip()):
-        return False
-    if re.search(r"\b(colony|nagar|road|street|school|hospital|office|tower|apartment|residency|township|bazar|bazaar|mandal|district)\b", tok, re.I):
-        return False
-    return True
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z .'\-]{4,}", tok or "")) and not NOT_NAME_START.match(tok)
 
 
-def discover_villages(addresses, known, min_count=3):
+VILLAGE_SUFFIX = re.compile(r"(thanda|tanda|gudem|palli|palle|pally|palem|puram|peta|petta|padu|konda|cheruvu|varam|vaaram)$", re.I)
+
+
+def discover_villages(addresses, known, min_count=2, exclude=NOT_A_VILLAGE):
+    """Find village names that are missing from the master list. A name counts if it is the village
+    slot of the address >= min_count times, or it repeats later in addresses (>=5 times, or >=2 times
+    when it ends like a village: -thanda, -gudem, -palli, -puram ...)."""
     known_keys = [norm_key(k) for k in known]
-    groups = defaultdict(Counter)
+    first, later = defaultdict(Counter), defaultdict(Counter)
     for a in addresses:
         toks = [t.strip() for t in re.split(r"[,;]", a or "") if t.strip()]
-        for t in toks[1:]:
-            if clean_candidate(t) and norm_key(t) not in GENERIC_PLACE_KEYS:
-                groups[norm_key(t)][t.title()] += 1
-    ranked = sorted(groups.items(), key=lambda kv: -sum(kv[1].values()))
-    merged = []
-    for k, c in ranked:
-        for m in merged:
-            if sim(k, m[0]) >= 0.84:
-                m[1].update(c)
-                break
-        else:
-            merged.append([k, Counter(c)])
-    return [
-        m[1].most_common(1)[0][0]
-        for m in merged
-        if sum(m[1].values()) >= min_count and all(sim(m[0], kk) < 0.84 for kk in known_keys)
-    ]
+        for pos, t in enumerate(toks[1:], start=1):
+            cand = clean_village_token(t)
+            if not cand or not clean_candidate(cand):
+                continue
+            k = norm_key(cand)
+            if k in exclude or any(sim(k, g) >= 0.8 for g in GENERIC_PLACES):
+                continue
+            (first if pos == 1 else later)[k][cand.title()] += 1
+    clusters = []   # [key, spelling counter, n_first, n_later]
+    for src, is_first in ((first, True), (later, False)):
+        for k, c in sorted(src.items(), key=lambda kv: -sum(kv[1].values())):
+            for m in clusters:
+                if sim(k, m[0]) >= 0.82:
+                    m[1].update(c)
+                    m[2 if is_first else 3] += sum(c.values())
+                    break
+            else:
+                clusters.append([k, Counter(c), sum(c.values()) if is_first else 0, 0 if is_first else sum(c.values())])
+    out = []
+    for key, spell, n1, n2 in clusters:
+        rep = spell.most_common(1)[0][0]
+        ok = n1 >= min_count or (n2 >= 2 and VILLAGE_SUFFIX.search(rep.split()[-1] if rep.split() else rep))
+        if ok and all(sim(key, kk) < 0.82 for kk in known_keys):
+            out.append((rep, n1 + n2))
+    singles = [(r, n) for r, n in out if len(r.split()) == 1]
+    final = []
+    for r, n in out:
+        ws = r.split()
+        if len(ws) >= 2 and any(
+            sim(norm_key(w), norm_key(sr)) >= 0.85 and sn >= 3 * n for w in ws for sr, sn in singles
+        ):
+            continue
+        final.append(r)
+    return final
 
 
 # =====================================================================================
 # 5. ASSEMBLE RAW -> CLEAN DATAFRAME
 # =====================================================================================
+def fix_serials(raw_rows, window=20):
+    """Voters are printed consecutively, so true serial = row position + a (nearly) constant offset.
+    The most common offset in a window around each row beats a single misread digit (e.g. 971)."""
+    ocr = [tidy_sl(r["sl"]) for r in raw_rows]
+    offs = [(v - i) if v is not None else None for i, v in enumerate(ocr)]
+    out = []
+    for i, v in enumerate(ocr):
+        win = [o for o in offs[max(0, i - window): i + window + 1] if o is not None]
+        if not win:
+            out.append((None, None))
+            continue
+        s_i = i + Counter(win).most_common(1)[0][0]
+        out.append((s_i, None if v == s_i else ("Sl.No. corrected" if v is not None else "Sl.No. inferred")))
+    return out
+
+
 def _build_dataframe_impl(
     raw_rows,
     villages,
@@ -1235,10 +1325,10 @@ def _build_dataframe_impl(
     aliases=None,
 ):
     recs = []
-    for r in raw_rows:
-        sl = tidy_sl(r["sl"])
-        name = tidy_name(" ".join(r["name"]))
-        if not name or len(name) < 2 or re.search(r"mother roll|photo electoral|electoral roll", name, re.I):
+    serials = fix_serials(raw_rows)
+    for r, (sl, sl_flag) in zip(raw_rows, serials):
+        name = tidy_name(join_wrapped(r["name"]))
+        if not name or len(name) < 3 or re.search(r"mother roll|photo electoral|electoral roll", name, re.I):
             continue
         rel_name, relation = parse_relation(r["rel_name"], r["rel_label"])
         dob, dflag = parse_dob(r["dob"])
@@ -1250,23 +1340,19 @@ def _build_dataframe_impl(
         qual_val = clean_qualification_value(r["qual"]) if clean_text else (smart_title(" ".join(r["qual"])) or None)
         occ_val = clean_occupation_value(r["occ"]) if clean_text else (smart_title(" ".join(r["occ"])) or None)
 
-        rel_formatted = f"{rel_name} ({relation})" if (rel_name and relation) else (rel_name or None)
-        r_flags = [f for f in (dflag, gflag) if f]
-        if not rel_formatted:
-            r_flags.append("relation missing")
-
         recs.append(dict(
             _page=r["page"],
             sl=sl,
             name=name,
-            rel=rel_formatted,
+            rel_name=rel_name,
+            relation=relation,
             addr=tidy_address(r["addr"]),
             qual=qual_val,
             occ=occ_val,
             dob=dob,
             gender=gender,
             epic=parse_epic(r["epic"]),
-            _flags=r_flags,
+            _flags=[f for f in (dflag, gflag, sl_flag) if f],
         ))
 
     df = pd.DataFrame(recs)
@@ -1274,12 +1360,32 @@ def _build_dataframe_impl(
         return pd.DataFrame(columns=OUT_COLS + ["Mandal", "Part No."]), pd.DataFrame()
 
     df = df.reset_index(drop=True)
-    for i in range(len(df)):
+    n = len(df)
+    for i in range(n):                       # forward: previous serial + 1
+        if (df.at[i, "sl"] is None or pd.isna(df.at[i, "sl"])) and i > 0 and not pd.isna(df.at[i - 1, "sl"]):
+            df.at[i, "sl"] = df.at[i - 1, "sl"] + 1
+            df.at[i, "_flags"] = df.at[i, "_flags"] + ["Sl.No. inferred"]
+    for i in range(n - 2, -1, -1):           # backward: leading gaps, next serial - 1
+        if (df.at[i, "sl"] is None or pd.isna(df.at[i, "sl"])) and not pd.isna(df.at[i + 1, "sl"]):
+            df.at[i, "sl"] = df.at[i + 1, "sl"] - 1
+            df.at[i, "_flags"] = df.at[i, "_flags"] + ["Sl.No. inferred"]
+    for i in range(n):
         if df.at[i, "sl"] is None or pd.isna(df.at[i, "sl"]):
-            df.at[i, "sl"] = (df.at[i - 1, "sl"] + 1) if i > 0 else 1
+            df.at[i, "sl"] = 1
             df.at[i, "_flags"] = df.at[i, "_flags"] + ["Sl.No. inferred"]
     df["sl"] = df["sl"].astype(int)
-    df = df.drop_duplicates("sl", keep="first").sort_values("sl").reset_index(drop=True)
+    df = df.drop_duplicates(["sl", "name"], keep="first").sort_values("sl", kind="stable").reset_index(drop=True)
+
+    if clean_text:
+        old_n, old_r = df["name"].copy(), df["rel_name"].copy()
+        df["name"], df["rel_name"] = purify_person_names(df["name"], df["rel_name"])
+        for i in range(len(df)):
+            if df.at[i, "name"] != old_n[i] or df.at[i, "rel_name"] != old_r[i]:
+                df.at[i, "_flags"] = df.at[i, "_flags"] + ["name spelling auto-corrected - verify"]
+    df["rel"] = [
+        f"{n} ({r})" if isinstance(n, str) and n and isinstance(r, str) and r else (n if isinstance(n, str) and n else None)
+        for n, r in zip(df["rel_name"], df["relation"])
+    ]
 
     if clean_text:
         m_occ = consolidate(df["occ"].dropna().tolist(), seeds=SEED_OCCUPATIONS)
@@ -1287,9 +1393,17 @@ def _build_dataframe_impl(
         m_qual = consolidate(df["qual"].dropna().tolist(), seeds=SEED_QUALIFICATIONS)
         df["qual"] = df["qual"].map(lambda v: m_qual.get(v, v) if v else v)
 
-    canon = list(villages) + list(dict.fromkeys(BUILTIN_VILLAGE_ALIASES.values()))
+    canon = list(villages)
+    if not any(norm_key(c) == "khammam" for c in canon):
+        canon.append("Khammam")
     if auto_discover:
-        canon += discover_villages(df["addr"].tolist(), canon)
+        canon += discover_villages(
+            df["addr"].tolist(),
+            canon,
+            exclude=set(NOT_A_VILLAGE) | GENERIC_PLACES,
+        )
+    if mandal and not any(norm_key(c) == norm_key(mandal) for c in canon):
+        canon.append(mandal.strip().title())
 
     vi = VillageIndex(canon, cutoff, mandal, aliases)
     res = df["addr"].map(vi.purify)
@@ -1298,8 +1412,15 @@ def _build_dataframe_impl(
         v, fl = x[0], ([x[2]] if x[2] else [])
         if not v:
             toks = [t.strip() for t in re.split(r"[,;]", addr or "") if t.strip()]
-            if len(toks) > 1 and clean_candidate(toks[1]) and norm_key(toks[1]) not in GENERIC_PLACE_KEYS:
-                v, fl = tidy_name(toks[1]), ["village not in master list - verify"]
+            cand = next((c for c in (clean_village_token(t) for t in toks[1:]) if c), "")
+            if cand and clean_candidate(cand) and norm_key(cand) not in vi.not_village:
+                near, _sc = vi.nearest(cand, 0.75)
+                if near:
+                    v, fl = near, ["village spelling snapped to nearest - verify"]
+                elif len(cand.split()) <= 2:
+                    v, fl = tidy_name(cand), ["village not in master list - verify"]
+            if not v and vi.generic and re.search(r"colony|nagar|road|street|rural|khammam|beside|near|centre|chowk", addr or "", re.I):
+                v, fl = vi.generic, ["village assumed (town locality) - verify"]
         villages_out.append(v)
         vflags.append(fl)
 
@@ -1328,7 +1449,6 @@ def _build_dataframe_impl(
         "Sl.No.": rv["sl"],
         "PDF Page": rv["_page"],
         "Name": rv["name"],
-        "Relation": rv["rel"],
         "Address (OCR)": rv["addr"],
         "Village assigned": rv["village"],
         "DOB": rv["dob"],
@@ -1338,13 +1458,10 @@ def _build_dataframe_impl(
 
 
 def build_dataframe(raw_rows, villages, cutoff=0.82, auto_discover=True, clean_text=True, mandal="", part="", aliases=None):
-    key = hashlib.md5(pickle.dumps((
-        raw_rows, list(villages), cutoff, auto_discover, clean_text, mandal, part,
-        sorted((aliases or {}).items()),
-    ))).hexdigest()
+    """Cached wrapper: re-clicking widgets no longer re-runs the heavy fuzzy matching."""
+    key = hashlib.md5(pickle.dumps((raw_rows, list(villages), cutoff, auto_discover, clean_text, mandal, part,
+                                    sorted((aliases or {}).items())))).hexdigest()
     store = st.session_state.setdefault("_df_cache", {})
-    if len(store) > 8:
-        store.clear()
     if key not in store:
         store[key] = _build_dataframe_impl(raw_rows, villages, cutoff, auto_discover, clean_text, mandal, part, aliases)
     return store[key]
@@ -1360,7 +1477,7 @@ def village_summary(master):
             "Male Voters", "Female Voters", "Third Gender", "Sl.No. Range"
         ])
     keys = (["Mandal"] if "Mandal" in master.columns and master["Mandal"].nunique() > 1 else []) + [OUT_COLS[3]]
-    g = master.groupby(keys, dropna=False)
+    g = master.groupby(keys if len(keys) > 1 else keys[0], dropna=False)
     rows = []
     for v, d in g:
         mand = None
@@ -1382,15 +1499,14 @@ def village_summary(master):
 
 
 def _to_excel_impl(master, review, village_sheets=True):
+    """xlsxwriter version: styles whole columns / ranges instead of every cell (5-10x faster)."""
     buf = io.BytesIO()
     summ = village_summary(master)
     with pd.ExcelWriter(buf, engine="xlsxwriter") as xw:
         wb = xw.book
-        hdr = wb.add_format({
-            "bold": True, "font_color": "#FFFFFF", "bg_color": "#1F4E78",
-            "align": "center", "valign": "vcenter", "text_wrap": True,
-            "border": 1, "border_color": "#D1D5DB", "font_name": "Calibri", "font_size": 11,
-        })
+        hdr = wb.add_format({"bold": True, "font_color": "#FFFFFF", "bg_color": "#1F4E78", "align": "center",
+                             "valign": "vcenter", "text_wrap": True, "border": 1, "border_color": "#D1D5DB",
+                             "font_name": "Calibri", "font_size": 11})
         left = wb.add_format({"align": "left", "valign": "vcenter", "font_name": "Calibri", "font_size": 11})
         center = wb.add_format({"align": "center", "valign": "vcenter", "font_name": "Calibri", "font_size": 11})
         zebra = wb.add_format({"bg_color": "#F4F7FA", "border": 1, "border_color": "#D1D5DB"})
@@ -1408,14 +1524,10 @@ def _to_excel_impl(master, review, village_sheets=True):
                 w = max([len(str(col))] + [len(x) for x in sample]) if len(sample) else 10
                 ws.set_column(c, c, min(max(w + 3, 12), 48), center if c in (0, 7, 8) else left)
             if n_rows:
-                ws.conditional_format(
-                    1, 0, n_rows, n_cols - 1,
-                    {"type": "formula", "criteria": "=MOD(ROW(),2)=0", "format": zebra},
-                )
-                ws.conditional_format(
-                    1, 0, n_rows, n_cols - 1,
-                    {"type": "formula", "criteria": "=TRUE", "format": grid},
-                )
+                ws.conditional_format(1, 0, n_rows, n_cols - 1,
+                                      {"type": "formula", "criteria": "=MOD(ROW(),2)=0", "format": zebra})
+                ws.conditional_format(1, 0, n_rows, n_cols - 1,
+                                      {"type": "formula", "criteria": "=TRUE", "format": grid})
             ws.freeze_panes(1, 0)
             ws.autofilter(0, 0, max(n_rows, 1), max(n_cols - 1, 0))
 
@@ -1438,22 +1550,16 @@ def _to_excel_impl(master, review, village_sheets=True):
 
 
 def to_excel(master, review, village_sheets=True):
+    """Cached: the workbook is rebuilt only when the data actually changes."""
     key = hashlib.md5(
         master.to_csv(index=False).encode() + review.to_csv(index=False).encode() + str(village_sheets).encode()
     ).hexdigest()
     store = st.session_state.setdefault("_xlsx_cache", {})
     if key not in store:
-        if len(store) > 3:
+        if len(store) > 6:
             store.clear()
         store[key] = _to_excel_impl(master, review, village_sheets)
     return store[key]
-
-
-def to_zip(excel_bytes: bytes, excel_filename: str) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        zf.writestr(excel_filename, excel_bytes)
-    return buf.getvalue()
 
 
 # =====================================================================================
@@ -1503,26 +1609,21 @@ def main():
     <div class="header-banner">
         <div class="header-badge">🚗 Warangal – Khammam – Nalgonda Graduate MLC</div>
         <h2>📊 Electoral Roll PDFs → Purified Village-Wise Excel Console</h2>
-        <p>Extracts all voters cleanly with purified Names &amp; Relations, accurate Male/Female counts, normalized Village/Hamlet sheets, and multi-sheet Excel / ZIP export.</p>
+        <p>Auto-detects Mandal &amp; Part No. from Page 1 of each PDF, purifies all columns (Male &amp; Female voters, Qualification, Occupation, Address, and Village/Hamlet), and exports clean multi-sheet Excel / ZIP.</p>
     </div>
     """, unsafe_allow_html=True)
 
     with st.sidebar:
-        st.header("Throttle-Safe Settings")
-        dpi = st.select_slider(
-            "OCR resolution (DPI)", [180, 220, 250, 300], 220,
-            help="220 DPI balances speed and clarity while keeping CPU/RAM low.",
-        )
+        st.header("Extraction & Purification Settings")
+        dpi = st.select_slider("OCR resolution (DPI)", [200, 250, 300], 300, help="300 = best accuracy. 250 is ~25% faster with a small accuracy drop.")
         cores = os.cpu_count() or 1
-        workers = st.slider(
-            "Parallel workers", 1, max(2, min(cores, 4)), safe_workers(),
-            help="Capped at 2 by default to prevent CPU throttling on shared hosting.",
-        )
+        workers = st.slider("Parallel workers", 1, max(2, min(cores, 8)), safe_workers(),
+                            help="Auto-set to what this machine's memory can hold. More workers = faster ONLY if RAM allows.")
         _lim, _used = mem_limit_mb(), mem_used_mb()
         st.caption(f"Memory: {(_used or 0):,.0f} / {_lim:,.0f} MB" if _used else f"Memory limit: {_lim:,.0f} MB")
         cutoff = st.slider(
             "Village match strictness", 0.70, 0.95, 0.82, 0.01,
-            help="Lower = more aggressive spelling correction",
+            help="Lower = more aggressive spelling correction"
         )
         auto = st.checkbox("Auto-discover villages from the PDF itself", True)
         clean_text = st.checkbox("Standardize Qualification & Occupation spellings", True)
@@ -1542,7 +1643,7 @@ def main():
         accept_multiple_files=True,
     )
     if not ups:
-        st.info("Upload one or more PDFs above. Process 1–2 parts at a time for fastest, throttle-free results.")
+        st.info("Upload one or more PDFs above. Mandal name and Part No. are automatically read from Page 1 of each PDF and can be adjusted below.")
         return
 
     cfg = {}
@@ -1552,7 +1653,7 @@ def main():
     cleanup_old_cache()
     for u in ups:
         data = u.getbuffer()
-        dig = hashlib.md5(data[: 4 << 20]).hexdigest() + f"_{u.size}"
+        dig = hashlib.md5(data[: 4 << 20]).hexdigest() + f"_{u.size}"  # fast fingerprint (first 4 MB + size)
         tpath = os.path.join(CACHE_ROOT, f"{dig}.pdf")
         if not os.path.exists(tpath):
             with open(tpath, "wb") as f:
@@ -1589,7 +1690,7 @@ def main():
                 futs, it = set(), iter(pages)
 
                 def top_up(_path=path, _dig=digests[u.name]):
-                    while len(futs) < workers:
+                    while len(futs) < workers + 1:
                         p_next = next(it, None)
                         if p_next is None:
                             break
@@ -1603,7 +1704,7 @@ def main():
                         futs.discard(fu)
                         try:
                             p, rows, err = fu.result()
-                        except Exception as e:
+                        except Exception as e:  # a single bad page must never stop the whole job
                             p, rows, err = 0, [], repr(e)
                         raw += rows
                         if err:
@@ -1611,9 +1712,9 @@ def main():
                         done += 1
                         bar.progress(min(1.0, done / max(1, len(pages))))
                         status.write(f"{u.name}: page {p} done ({done}/{len(pages)})")
-                    time.sleep(0.12)
                     top_up()
             gc.collect()
+            raw.sort(key=lambda r: r.get("page", 0))   # pages finish out of order; restore PDF order
             st.session_state["raw"][u.name] = raw
 
     if st.session_state.get("raw"):
@@ -1650,68 +1751,31 @@ def main():
         m4.metric("Villages", master.groupby(["Mandal", "Village / Hamlet"], dropna=False).ngroups if not master.empty else 0)
         m5.metric("Rows to review", len(review))
 
-        st.markdown("### 🎯 Village / Hamlet & Mobilization Filters")
-        fc1, fc2, fc3 = st.columns([1.4, 1.0, 1.4])
-        v_series = master[OUT_COLS[3]].fillna("(Unmatched)") if not master.empty else pd.Series(dtype=str)
-        v_opts = ["All Villages / Hamlets"] + [
-            f"{v} ({cnt})" for v, cnt in v_series.value_counts().items()
-        ]
-        sel_v_label = fc1.selectbox("🏘️ Village / Hamlet / Thanda", v_opts)
-        sel_gender = fc2.selectbox("👤 Gender", ["All", "Male", "Female", "Third Gender"])
-        q_text = fc3.text_input("🔍 Search Name, Occupation, or EPIC", placeholder="e.g. Bhukya, Teacher, TAC...")
-
-        view_master = master.copy()
-        sel_v_clean = "All"
-        if not view_master.empty:
-            if sel_v_label != "All Villages / Hamlets":
-                sel_v_clean = sel_v_label.rsplit(" (", 1)[0]
-                view_master = view_master[view_master[OUT_COLS[3]].fillna("(Unmatched)") == sel_v_clean]
-            if sel_gender != "All":
-                view_master = view_master[view_master[OUT_COLS[8]] == sel_gender]
-            if q_text.strip():
-                needle = q_text.strip().lower()
-                mask = view_master.apply(lambda row: row.astype(str).str.lower().str.contains(needle, regex=False).any(), axis=1)
-                view_master = view_master[mask]
-
-        t1, t2, t3 = st.tabs([f"Master Roll ({len(view_master):,})", "Village Summary", f"Review ({len(review):,})"])
-        t1.dataframe(view_master, use_container_width=True)
-        t2.dataframe(village_summary(view_master if sel_v_clean != "All" else master), use_container_width=True)
-        t3.dataframe(review, use_container_width=True)
+        t1, t2, t3 = st.tabs(["Master roll", "Village summary", "Review"])
+        t1.dataframe(master, width="stretch")
+        t2.dataframe(village_summary(master), width="stretch")
+        t3.dataframe(review, width="stretch")
 
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ts = datetime.now().strftime("%Y%m%d_%H%M")
-        v_tag = f"_{re.sub(r'[^A-Za-z0-9]+', '_', sel_v_clean).strip('_')}" if sel_v_clean != "All" else ""
-
         if len(per_file) == 1:
-            fname, _ = next(iter(per_file.items()))
+            fname, (m, r) = next(iter(per_file.items()))
             mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
-            out_name = f"{mand_tag or os.path.splitext(fname)[0]}{v_tag}_Purified_{ts}.xlsx"
-            xlsx_bytes = to_excel(view_master, review)
-            d1, d2 = st.columns(2)
-            d1.download_button("📗 Download Excel (.xlsx)", xlsx_bytes, out_name, mime=mime, use_container_width=True)
-            d2.download_button(
-                "🗜️ Download Compressed ZIP (.zip)",
-                to_zip(xlsx_bytes, out_name),
-                out_name.replace(".xlsx", ".zip"),
-                mime="application/zip",
-                use_container_width=True,
-            )
+            out_name = f"{mand_tag or os.path.splitext(fname)[0]}_Purified_{ts}.xlsx"
+            st.download_button("📗 Download Excel (.xlsx)", to_excel(m, r), out_name, mime=mime, width="stretch")
         else:
-            xlsx_bytes = to_excel(view_master, review, village_sheets=(sel_v_clean != "All"))
-            zip_buf = io.BytesIO()
-            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as z:
-                z.writestr(f"District_Combined{v_tag}_{ts}.xlsx", xlsx_bytes)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(f"District_Combined_{ts}.xlsx", to_excel(master, review, village_sheets=False))
                 for fname, (m, r) in per_file.items():
                     mand_tag = re.sub(r"[^A-Za-z0-9]+", "_", cfg.get(fname, ("", ""))[0]).strip("_")
                     z.writestr(f"{mand_tag or os.path.splitext(fname)[0]}_Purified.xlsx", to_excel(m, r))
             st.download_button(
                 "🗜️ Download ZIP (district workbook + one Excel per PDF)",
-                zip_buf.getvalue(),
+                buf.getvalue(),
                 f"District_Voter_Lists_Purified_{ts}.zip",
                 mime="application/zip",
-                use_container_width=True,
+                width="stretch",
             )
-
-
 if __name__ == "__main__":
     main()
